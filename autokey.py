@@ -7,8 +7,9 @@ Exit is only on the tray menu.
 A hotkey copies that file's text into the focused box, then puts back whatever
 was on the clipboard before the paste.
 
-Two more hotkeys stay on this PC. One lets you drag a screen rectangle.
-The other copies that rectangle onto the clipboard as an image.
+Two more hotkeys stay on this PC. One lets you drag a screen rectangle and
+keeps a blue border on it while the capture runs. The other ends that
+capture and copies the rectangle to the clipboard.
 
 The Meetings tab signs in to Job Tracker. The server decides which interviews
 in the next hour are due, and AutoKey shows those reminders.
@@ -47,7 +48,7 @@ except ImportError:
     )
     raise SystemExit(1)
 
-APP_VERSION = "1.2.1"
+APP_VERSION = "1.3.0"
 APP_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = APP_DIR / "bindings.json"
 LOG_PATH = APP_DIR / "autokey.log"
@@ -104,6 +105,7 @@ NAME_ALIASES = {
 
 user32 = ctypes.WinDLL("user32", use_last_error=True)
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
 
 user32.OpenClipboard.argtypes = [wintypes.HWND]
 user32.OpenClipboard.restype = wintypes.BOOL
@@ -133,6 +135,46 @@ user32.MessageBeep.argtypes = [wintypes.UINT]
 user32.MessageBeep.restype = wintypes.BOOL
 user32.GetSystemMetrics.argtypes = [ctypes.c_int]
 user32.GetSystemMetrics.restype = ctypes.c_int
+user32.RegisterClassW.argtypes = [ctypes.c_void_p]
+user32.RegisterClassW.restype = wintypes.ATOM
+user32.CreateWindowExW.argtypes = [
+    wintypes.DWORD,
+    wintypes.LPCWSTR,
+    wintypes.LPCWSTR,
+    wintypes.DWORD,
+    ctypes.c_int,
+    ctypes.c_int,
+    ctypes.c_int,
+    ctypes.c_int,
+    wintypes.HWND,
+    wintypes.HMENU,
+    wintypes.HINSTANCE,
+    wintypes.LPVOID,
+]
+user32.CreateWindowExW.restype = wintypes.HWND
+user32.DestroyWindow.argtypes = [wintypes.HWND]
+user32.DestroyWindow.restype = wintypes.BOOL
+user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+user32.ShowWindow.restype = wintypes.BOOL
+user32.UpdateWindow.argtypes = [wintypes.HWND]
+user32.UpdateWindow.restype = wintypes.BOOL
+user32.SetWindowPos.argtypes = [
+    wintypes.HWND,
+    wintypes.HWND,
+    ctypes.c_int,
+    ctypes.c_int,
+    ctypes.c_int,
+    ctypes.c_int,
+    wintypes.UINT,
+]
+user32.SetWindowPos.restype = wintypes.BOOL
+user32.DefWindowProcW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+user32.DefWindowProcW.restype = ctypes.c_ssize_t
+
+kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
+kernel32.GetModuleHandleW.restype = wintypes.HINSTANCE
+gdi32.CreateSolidBrush.argtypes = [wintypes.DWORD]
+gdi32.CreateSolidBrush.restype = wintypes.HBRUSH
 
 SM_XVIRTUALSCREEN = 76
 SM_YVIRTUALSCREEN = 77
@@ -140,6 +182,18 @@ SM_CXVIRTUALSCREEN = 78
 SM_CYVIRTUALSCREEN = 79
 SCREEN_SELECT = "::autokey-select-area"
 SCREEN_CAPTURE = "::autokey-capture-area"
+CAPTURE_BORDER = 6
+CAPTURE_BORDER_COLOR = 0x00FF6D1A
+WS_EX_TOPMOST = 0x00000008
+WS_EX_TOOLWINDOW = 0x00000080
+WS_EX_TRANSPARENT = 0x00000020
+WS_EX_NOACTIVATE = 0x08000000
+WS_POPUP = 0x80000000
+WS_VISIBLE = 0x10000000
+HWND_TOPMOST = wintypes.HWND(-1)
+SWP_NOACTIVATE = 0x0010
+SWP_SHOWWINDOW = 0x0040
+SW_SHOWNOACTIVATE = 4
 
 kernel32.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
 kernel32.GlobalAlloc.restype = wintypes.HGLOBAL
@@ -350,6 +404,91 @@ def virtual_screen() -> tuple[int, int, int, int]:
         int(user32.GetSystemMetrics(SM_CXVIRTUALSCREEN)),
         int(user32.GetSystemMetrics(SM_CYVIRTUALSCREEN)),
     )
+
+
+class _WNDCLASSW(ctypes.Structure):
+    _fields_ = [
+        ("style", wintypes.UINT),
+        ("lpfnWndProc", ctypes.c_void_p),
+        ("cbClsExtra", ctypes.c_int),
+        ("cbWndExtra", ctypes.c_int),
+        ("hInstance", wintypes.HINSTANCE),
+        ("hIcon", wintypes.HICON),
+        ("hCursor", wintypes.HANDLE),
+        ("hbrBackground", wintypes.HBRUSH),
+        ("lpszMenuName", wintypes.LPCWSTR),
+        ("lpszClassName", wintypes.LPCWSTR),
+    ]
+
+
+_BORDER_WNDPROC = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)(
+    lambda hwnd, msg, wparam, lparam: user32.DefWindowProcW(hwnd, msg, wparam, lparam)
+)
+_border_class_ready = False
+
+
+def _ensure_border_class() -> None:
+    global _border_class_ready
+    if _border_class_ready:
+        return
+    brush = gdi32.CreateSolidBrush(CAPTURE_BORDER_COLOR)
+    if not brush:
+        raise OSError("Could not create the capture border")
+    info = _WNDCLASSW()
+    info.lpfnWndProc = ctypes.cast(_BORDER_WNDPROC, ctypes.c_void_p)
+    info.hInstance = kernel32.GetModuleHandleW(None)
+    info.hbrBackground = brush
+    info.lpszClassName = "AutoKeyCaptureBorder"
+    atom = user32.RegisterClassW(ctypes.byref(info))
+    if not atom and ctypes.get_last_error() not in (0, 1410):
+        raise OSError("Could not register the capture border")
+    _border_class_ready = True
+
+
+class CaptureBorder:
+    """Four click-through strips that stay above the screen around a rectangle."""
+
+    def __init__(self, region: tuple[int, int, int, int]) -> None:
+        _ensure_border_class()
+        left, top, width, height = region
+        thickness = CAPTURE_BORDER
+        strips = (
+            (left - thickness, top - thickness, width + thickness * 2, thickness),
+            (left - thickness, top + height, width + thickness * 2, thickness),
+            (left - thickness, top, thickness, height),
+            (left + width, top, thickness, height),
+        )
+        style = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE
+        self._windows: list[wintypes.HWND] = []
+        for x, y, w, h in strips:
+            hwnd = user32.CreateWindowExW(
+                style,
+                "AutoKeyCaptureBorder",
+                "",
+                WS_POPUP | WS_VISIBLE,
+                int(x),
+                int(y),
+                int(w),
+                int(h),
+                None,
+                None,
+                kernel32.GetModuleHandleW(None),
+                None,
+            )
+            if not hwnd:
+                continue
+            user32.SetWindowPos(hwnd, HWND_TOPMOST, int(x), int(y), int(w), int(h), SWP_NOACTIVATE | SWP_SHOWWINDOW)
+            user32.ShowWindow(hwnd, SW_SHOWNOACTIVATE)
+            user32.UpdateWindow(hwnd)
+            self._windows.append(hwnd)
+        if len(self._windows) != 4:
+            self.close()
+            raise OSError("Could not show the capture border")
+
+    def close(self) -> None:
+        for hwnd in self._windows:
+            user32.DestroyWindow(hwnd)
+        self._windows = []
 
 
 def restore_clipboard(items: list[tuple[int, bytes]] | None) -> bool:
@@ -1425,7 +1564,7 @@ class AreaSelector(tk.Toplevel):
         if self._rect is not None:
             self.canvas.delete(self._rect)
         self._rect = self.canvas.create_rectangle(
-            event.x, event.y, event.x, event.y, outline="#7eb6ff", width=2
+            event.x, event.y, event.x, event.y, outline="#1a6dff", width=CAPTURE_BORDER
         )
 
     def _drag(self, event) -> None:
@@ -1476,6 +1615,8 @@ class App:
         self._select_hotkey = ""
         self._capture_hotkey = ""
         self._region: tuple[int, int, int, int] | None = None
+        self._capturing = False
+        self._capture_border: CaptureBorder | None = None
         self._area_window: AreaSelector | None = None
         self._screen_recorder: HotkeyCapture | None = None
         self._screen_record_target = ""
@@ -1649,13 +1790,13 @@ class App:
         self.notebook.add(capture, text="Screen capture")
         ttk.Label(
             capture,
-            text="Record one hotkey to drag the area, and another to copy that area to the clipboard. Both stay on this PC.",
+            text="Record a hotkey to start a capture, and another to end it. Both stay on this PC.",
             style="Hint.TLabel",
             wraplength=760,
         ).pack(anchor="w", pady=(0, 10))
         capture_form = ttk.Frame(capture)
         capture_form.pack(anchor="w", fill="x")
-        ttk.Label(capture_form, text="Area hotkey").grid(row=0, column=0, sticky="w", pady=4)
+        ttk.Label(capture_form, text="Start hotkey").grid(row=0, column=0, sticky="w", pady=4)
         self.select_hotkey_entry = ttk.Entry(capture_form, textvariable=self.select_hotkey_var, width=28)
         self.select_hotkey_entry.grid(row=0, column=1, sticky="w", padx=(12, 0), pady=4)
         self.select_record_button = ttk.Button(
@@ -1665,7 +1806,7 @@ class App:
         ttk.Button(capture_form, text="Clear", width=10, command=lambda: self._clear_screen_hotkey("select")).grid(
             row=0, column=3, padx=(8, 0), pady=4
         )
-        ttk.Label(capture_form, text="Capture hotkey").grid(row=1, column=0, sticky="w", pady=4)
+        ttk.Label(capture_form, text="End hotkey").grid(row=1, column=0, sticky="w", pady=4)
         self.capture_hotkey_entry = ttk.Entry(capture_form, textvariable=self.capture_hotkey_var, width=28)
         self.capture_hotkey_entry.grid(row=1, column=1, sticky="w", padx=(12, 0), pady=4)
         self.capture_record_button = ttk.Button(
@@ -1680,7 +1821,7 @@ class App:
         ttk.Label(capture, textvariable=self.region_var).pack(anchor="w")
         ttk.Label(
             capture,
-            text="Press the area hotkey, then drag a rectangle. Esc cancels. Press the capture hotkey to put that rectangle on the clipboard.",
+            text="Press the start hotkey, then drag a rectangle. A blue border stays on that area until you press the end hotkey. Ending copies the area to the clipboard.",
             style="Hint.TLabel",
             wraplength=760,
         ).pack(anchor="w", pady=(8, 0))
@@ -2021,6 +2162,7 @@ class App:
         self._reminders.stop()
         self._watcher.stop()
         self._worker.join(timeout=5)
+        self._hide_capture_border()
         self._suspend_hotkeys()
         try:
             keyboard.unhook_all()
@@ -2098,10 +2240,13 @@ class App:
         self.select_hotkey_var.set(pretty_hotkey(self._select_hotkey) if self._select_hotkey else "")
         self.capture_hotkey_var.set(pretty_hotkey(self._capture_hotkey) if self._capture_hotkey else "")
         if self._region is None:
-            self.region_var.set("No area selected.")
+            self.region_var.set("No capture is running.")
             return
-        left, top, width, height = self._region
-        self.region_var.set(f"Area: {width} × {height} at {left}, {top}")
+        _left, _top, width, height = self._region
+        if self._capturing:
+            self.region_var.set(f"Capturing {width} × {height}. Blue border is on screen.")
+            return
+        self.region_var.set(f"Last area: {width} × {height}.")
 
     def _screen_payload(self) -> dict:
         payload: dict = {
@@ -2171,28 +2316,28 @@ class App:
         if typed_select and not select:
             self._show_screen_hotkeys()
             self._register_hotkeys()
-            messagebox.showerror("AutoKey", "The area hotkey needs a key, not only Ctrl, Alt, Shift, or Win.", parent=self.root)
+            messagebox.showerror("AutoKey", "The start hotkey needs a key, not only Ctrl, Alt, Shift, or Win.", parent=self.root)
             return
         if typed_capture and not capture:
             self._show_screen_hotkeys()
             self._register_hotkeys()
-            messagebox.showerror("AutoKey", "The capture hotkey needs a key, not only Ctrl, Alt, Shift, or Win.", parent=self.root)
+            messagebox.showerror("AutoKey", "The end hotkey needs a key, not only Ctrl, Alt, Shift, or Win.", parent=self.root)
             return
         file_hotkeys = {hotkey for hotkey, _path in self._bindings}
         if select and select in file_hotkeys:
             self._show_screen_hotkeys()
             self._register_hotkeys()
-            messagebox.showerror("AutoKey", "That area hotkey is already used by a text file.", parent=self.root)
+            messagebox.showerror("AutoKey", "That start hotkey is already used by a text file.", parent=self.root)
             return
         if capture and capture in file_hotkeys:
             self._show_screen_hotkeys()
             self._register_hotkeys()
-            messagebox.showerror("AutoKey", "That capture hotkey is already used by a text file.", parent=self.root)
+            messagebox.showerror("AutoKey", "That end hotkey is already used by a text file.", parent=self.root)
             return
         if select and capture and select == capture:
             self._show_screen_hotkeys()
             self._register_hotkeys()
-            messagebox.showerror("AutoKey", "The area hotkey and the capture hotkey must be different.", parent=self.root)
+            messagebox.showerror("AutoKey", "The start hotkey and the end hotkey must be different.", parent=self.root)
             return
         self._select_hotkey = select
         self._capture_hotkey = capture
@@ -2269,11 +2414,25 @@ class App:
             self.capture_hotkey_var.set("")
         self._save_screen_hotkeys()
 
+    def _hide_capture_border(self) -> None:
+        border = self._capture_border
+        self._capture_border = None
+        if border is not None:
+            border.close()
+
+    def _show_capture_border(self) -> None:
+        self._hide_capture_border()
+        if self._region is None:
+            return
+        self._capture_border = CaptureBorder(self._region)
+
     def _choose_capture_area(self) -> None:
         if self._area_window is not None or self._screen_recorder is not None:
             return
         was_visible = self.root.state() != "withdrawn"
         saved_geometry = self.root.geometry()
+        self._hide_capture_border()
+        self._capturing = False
         self._suspend_hotkeys()
         if not was_visible:
             self.root.deiconify()
@@ -2295,21 +2454,38 @@ class App:
                     pass
         if selector.result is not None:
             self._region = selector.result
+            try:
+                self._show_capture_border()
+            except OSError:
+                logging.exception("Could not show the capture border")
+                self._capturing = False
+                self._show_screen_hotkeys()
+                self._register_hotkeys()
+                self.status.set("Could not show the capture border.")
+                return
+            self._capturing = True
             self._show_screen_hotkeys()
             self._save()
         self._register_hotkeys()
         if selector.result is not None:
-            _left, _top, width, height = selector.result
-            self.status.set(f"Capture area saved: {width} × {height}.")
+            self.status.set("Capturing. The blue border stays until you press the end hotkey.")
         else:
+            self._show_screen_hotkeys()
             self.status.set("Area selection cancelled.")
 
-    def _copy_capture_area(self) -> None:
-        region = self._region
-        if region is None:
-            self._set_status("Choose a capture area first.")
-            self._notify("Choose a capture area first.")
+    def _end_screen_capture(self) -> None:
+        if not self._capturing or self._region is None:
+            self.status.set("No screen capture is running.")
             return
+        region = self._region
+        self._hide_capture_border()
+        self._capturing = False
+        self._show_screen_hotkeys()
+        self.root.update_idletasks()
+        time.sleep(0.05)
+        self._copy_region(region)
+
+    def _copy_region(self, region: tuple[int, int, int, int]) -> None:
         left, top, width, height = region
         try:
             from PIL import ImageGrab
@@ -2659,7 +2835,7 @@ class App:
                     self.root.after(0, self._choose_capture_area)
                     continue
                 if path == SCREEN_CAPTURE:
-                    self._copy_capture_area()
+                    self.root.after(0, self._end_screen_capture)
                     continue
                 self._paste_file(path)
             except Exception as exc:
