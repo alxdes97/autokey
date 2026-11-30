@@ -7,9 +7,9 @@ Exit is only on the tray menu.
 A hotkey copies that file's text into the focused box, then puts back whatever
 was on the clipboard before the paste.
 
-Two more hotkeys stay on this PC. One lets you drag a screen rectangle and
-keeps a blue border on it while the capture runs. The other ends that
-capture and copies the rectangle to the clipboard.
+Three more hotkeys stay on this PC. One starts a capture by dragging a
+screen rectangle and keeps a blue border on it. Another copies that
+rectangle to the clipboard. The last one ends the capture.
 
 The Meetings tab signs in to Job Tracker. The server decides which interviews
 in the next hour are due, and AutoKey shows those reminders.
@@ -48,7 +48,7 @@ except ImportError:
     )
     raise SystemExit(1)
 
-APP_VERSION = "1.3.0"
+APP_VERSION = "1.3.1"
 APP_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = APP_DIR / "bindings.json"
 LOG_PATH = APP_DIR / "autokey.log"
@@ -182,6 +182,7 @@ SM_CXVIRTUALSCREEN = 78
 SM_CYVIRTUALSCREEN = 79
 SCREEN_SELECT = "::autokey-select-area"
 SCREEN_CAPTURE = "::autokey-capture-area"
+SCREEN_END = "::autokey-end-capture"
 CAPTURE_BORDER = 6
 CAPTURE_BORDER_COLOR = 0x00FF6D1A
 WS_EX_TOPMOST = 0x00000008
@@ -1614,6 +1615,7 @@ class App:
         self._transform_on = False
         self._select_hotkey = ""
         self._capture_hotkey = ""
+        self._end_hotkey = ""
         self._region: tuple[int, int, int, int] | None = None
         self._capturing = False
         self._capture_border: CaptureBorder | None = None
@@ -1631,6 +1633,7 @@ class App:
         self.transform_enabled = tk.BooleanVar(value=False)
         self.select_hotkey_var = tk.StringVar(value="")
         self.capture_hotkey_var = tk.StringVar(value="")
+        self.end_hotkey_var = tk.StringVar(value="")
         self.region_var = tk.StringVar(value="No area selected.")
         self.screen_hint = tk.StringVar(value="Click Record and press the keys, or type a combo such as ctrl+alt+1.")
         self.server_var = tk.StringVar(value=DEFAULT_SERVER)
@@ -1790,7 +1793,7 @@ class App:
         self.notebook.add(capture, text="Screen capture")
         ttk.Label(
             capture,
-            text="Record a hotkey to start a capture, and another to end it. Both stay on this PC.",
+            text="Record a start hotkey, a capture hotkey, and an end hotkey. All three stay on this PC.",
             style="Hint.TLabel",
             wraplength=760,
         ).pack(anchor="w", pady=(0, 10))
@@ -1806,7 +1809,7 @@ class App:
         ttk.Button(capture_form, text="Clear", width=10, command=lambda: self._clear_screen_hotkey("select")).grid(
             row=0, column=3, padx=(8, 0), pady=4
         )
-        ttk.Label(capture_form, text="End hotkey").grid(row=1, column=0, sticky="w", pady=4)
+        ttk.Label(capture_form, text="Capture hotkey").grid(row=1, column=0, sticky="w", pady=4)
         self.capture_hotkey_entry = ttk.Entry(capture_form, textvariable=self.capture_hotkey_var, width=28)
         self.capture_hotkey_entry.grid(row=1, column=1, sticky="w", padx=(12, 0), pady=4)
         self.capture_record_button = ttk.Button(
@@ -1816,12 +1819,22 @@ class App:
         ttk.Button(capture_form, text="Clear", width=10, command=lambda: self._clear_screen_hotkey("capture")).grid(
             row=1, column=3, padx=(8, 0), pady=4
         )
+        ttk.Label(capture_form, text="End hotkey").grid(row=2, column=0, sticky="w", pady=4)
+        self.end_hotkey_entry = ttk.Entry(capture_form, textvariable=self.end_hotkey_var, width=28)
+        self.end_hotkey_entry.grid(row=2, column=1, sticky="w", padx=(12, 0), pady=4)
+        self.end_record_button = ttk.Button(
+            capture_form, text="Record", width=10, command=lambda: self._toggle_screen_record("end")
+        )
+        self.end_record_button.grid(row=2, column=2, padx=(8, 0), pady=4)
+        ttk.Button(capture_form, text="Clear", width=10, command=lambda: self._clear_screen_hotkey("end")).grid(
+            row=2, column=3, padx=(8, 0), pady=4
+        )
         ttk.Label(capture, textvariable=self.screen_hint, style="Hint.TLabel", wraplength=760).pack(anchor="w", pady=(8, 0))
         ttk.Button(capture, text="Save hotkeys", command=self._save_screen_hotkeys, width=16).pack(anchor="w", pady=(8, 12))
         ttk.Label(capture, textvariable=self.region_var).pack(anchor="w")
         ttk.Label(
             capture,
-            text="Press the start hotkey, then drag a rectangle. A blue border stays on that area until you press the end hotkey. Ending copies the area to the clipboard.",
+            text="Press start, then drag a rectangle. A blue border stays on that area. Press capture to copy it to the clipboard. Press end to remove the border.",
             style="Hint.TLabel",
             wraplength=760,
         ).pack(anchor="w", pady=(8, 0))
@@ -2234,11 +2247,28 @@ class App:
             used.add(self._select_hotkey)
         if self._capture_hotkey:
             used.add(self._capture_hotkey)
+        if self._end_hotkey:
+            used.add(self._end_hotkey)
         return used
+
+    def _screen_hotkey_value(self, target: str) -> str:
+        if target == "select":
+            return self._select_hotkey
+        if target == "capture":
+            return self._capture_hotkey
+        return self._end_hotkey
+
+    def _screen_hotkey_var(self, target: str) -> tk.StringVar:
+        if target == "select":
+            return self.select_hotkey_var
+        if target == "capture":
+            return self.capture_hotkey_var
+        return self.end_hotkey_var
 
     def _show_screen_hotkeys(self) -> None:
         self.select_hotkey_var.set(pretty_hotkey(self._select_hotkey) if self._select_hotkey else "")
         self.capture_hotkey_var.set(pretty_hotkey(self._capture_hotkey) if self._capture_hotkey else "")
+        self.end_hotkey_var.set(pretty_hotkey(self._end_hotkey) if self._end_hotkey else "")
         if self._region is None:
             self.region_var.set("No capture is running.")
             return
@@ -2252,6 +2282,7 @@ class App:
         payload: dict = {
             "select_hotkey": self._select_hotkey,
             "capture_hotkey": self._capture_hotkey,
+            "end_hotkey": self._end_hotkey,
             "region": None,
         }
         if self._region is not None:
@@ -2265,13 +2296,16 @@ class App:
             return
         select = self._clean_screen_hotkey(str(block.get("select_hotkey") or ""))
         capture = self._clean_screen_hotkey(str(block.get("capture_hotkey") or ""))
+        end = self._clean_screen_hotkey(str(block.get("end_hotkey") or ""))
         used = {hotkey for hotkey, _path in self._bindings}
-        if select in used:
-            select = ""
-        if capture in used or (capture and capture == select):
-            capture = ""
-        self._select_hotkey = select
-        self._capture_hotkey = capture
+        chosen: list[str] = []
+        for value in (select, capture, end):
+            if not value or value in used or value in chosen:
+                continue
+            chosen.append(value)
+        self._select_hotkey = select if select in chosen else ""
+        self._capture_hotkey = capture if capture in chosen else ""
+        self._end_hotkey = end if end in chosen else ""
         self._region = None
         region = block.get("region") or {}
         if isinstance(region, dict):
@@ -2299,48 +2333,49 @@ class App:
         return hotkey
 
     def _screen_field_text(self, target: str) -> str:
-        var = self.select_hotkey_var if target == "select" else self.capture_hotkey_var
-        text = var.get().strip()
+        text = self._screen_hotkey_var(target).get().strip()
         if text.startswith("Press the hotkey"):
-            return self._select_hotkey if target == "select" else self._capture_hotkey
+            return self._screen_hotkey_value(target)
         return text
 
     def _save_screen_hotkeys(self) -> None:
         if self._screen_recorder is not None:
             self.screen_hint.set("Finish or cancel recording first.")
             return
-        typed_select = self._screen_field_text("select")
-        typed_capture = self._screen_field_text("capture")
-        select = self._clean_screen_hotkey(typed_select)
-        capture = self._clean_screen_hotkey(typed_capture)
-        if typed_select and not select:
-            self._show_screen_hotkeys()
-            self._register_hotkeys()
-            messagebox.showerror("AutoKey", "The start hotkey needs a key, not only Ctrl, Alt, Shift, or Win.", parent=self.root)
-            return
-        if typed_capture and not capture:
-            self._show_screen_hotkeys()
-            self._register_hotkeys()
-            messagebox.showerror("AutoKey", "The end hotkey needs a key, not only Ctrl, Alt, Shift, or Win.", parent=self.root)
-            return
+        typed = {
+            "select": self._screen_field_text("select"),
+            "capture": self._screen_field_text("capture"),
+            "end": self._screen_field_text("end"),
+        }
+        cleaned = {name: self._clean_screen_hotkey(value) for name, value in typed.items()}
+        labels = {"select": "start", "capture": "capture", "end": "end"}
+        for name, label in labels.items():
+            if typed[name] and not cleaned[name]:
+                self._show_screen_hotkeys()
+                self._register_hotkeys()
+                messagebox.showerror(
+                    "AutoKey",
+                    f"The {label} hotkey needs a key, not only Ctrl, Alt, Shift, or Win.",
+                    parent=self.root,
+                )
+                return
         file_hotkeys = {hotkey for hotkey, _path in self._bindings}
-        if select and select in file_hotkeys:
+        for name, label in labels.items():
+            hotkey = cleaned[name]
+            if hotkey and hotkey in file_hotkeys:
+                self._show_screen_hotkeys()
+                self._register_hotkeys()
+                messagebox.showerror("AutoKey", f"That {label} hotkey is already used by a text file.", parent=self.root)
+                return
+        values = [cleaned[name] for name in ("select", "capture", "end") if cleaned[name]]
+        if len(values) != len(set(values)):
             self._show_screen_hotkeys()
             self._register_hotkeys()
-            messagebox.showerror("AutoKey", "That start hotkey is already used by a text file.", parent=self.root)
+            messagebox.showerror("AutoKey", "The start, capture, and end hotkeys must be different.", parent=self.root)
             return
-        if capture and capture in file_hotkeys:
-            self._show_screen_hotkeys()
-            self._register_hotkeys()
-            messagebox.showerror("AutoKey", "That end hotkey is already used by a text file.", parent=self.root)
-            return
-        if select and capture and select == capture:
-            self._show_screen_hotkeys()
-            self._register_hotkeys()
-            messagebox.showerror("AutoKey", "The start hotkey and the end hotkey must be different.", parent=self.root)
-            return
-        self._select_hotkey = select
-        self._capture_hotkey = capture
+        self._select_hotkey = cleaned["select"]
+        self._capture_hotkey = cleaned["capture"]
+        self._end_hotkey = cleaned["end"]
         self._show_screen_hotkeys()
         self._save()
         self._register_hotkeys()
@@ -2352,16 +2387,17 @@ class App:
         except tk.TclError:
             pass
 
-    def _screen_record_widgets(self, target: str):
-        if target == "select":
-            return self.select_hotkey_entry, self.select_record_button, self.capture_record_button
-        return self.capture_hotkey_entry, self.capture_record_button, self.select_record_button
+    def _screen_record_controls(self) -> list[tuple[ttk.Entry, ttk.Button]]:
+        return [
+            (self.select_hotkey_entry, self.select_record_button),
+            (self.capture_hotkey_entry, self.capture_record_button),
+            (self.end_hotkey_entry, self.end_record_button),
+        ]
 
     def _end_screen_record_ui(self) -> None:
-        self.select_hotkey_entry.configure(state="normal")
-        self.capture_hotkey_entry.configure(state="normal")
-        self.select_record_button.configure(text="Record", state="normal")
-        self.capture_record_button.configure(text="Record", state="normal")
+        for entry, button in self._screen_record_controls():
+            entry.configure(state="normal")
+            button.configure(text="Record", state="normal")
 
     def _toggle_screen_record(self, target: str) -> None:
         if self._area_window is not None:
@@ -2377,10 +2413,15 @@ class App:
             return
         self._suspend_hotkeys()
         self._screen_record_target = target
-        entry, button, other_button = self._screen_record_widgets(target)
-        button.configure(text="Cancel")
-        entry.configure(state="disabled")
-        other_button.configure(state="disabled")
+        for entry, button in self._screen_record_controls():
+            if (target == "select" and entry is self.select_hotkey_entry) or (
+                target == "capture" and entry is self.capture_hotkey_entry
+            ) or (target == "end" and entry is self.end_hotkey_entry):
+                button.configure(text="Cancel")
+                entry.configure(state="disabled")
+            else:
+                button.configure(state="disabled")
+                entry.configure(state="disabled")
         self._screen_recorder = HotkeyCapture(
             self._screen_after,
             lambda hotkey: self._screen_recorded(target, hotkey),
@@ -2392,8 +2433,7 @@ class App:
     def _screen_recorded(self, target: str, hotkey: str) -> None:
         self._screen_recorder = None
         self._end_screen_record_ui()
-        var = self.select_hotkey_var if target == "select" else self.capture_hotkey_var
-        var.set(hotkey)
+        self._screen_hotkey_var(target).set(hotkey)
         self.screen_hint.set(f"Recorded {pretty_hotkey(hotkey)}.")
         self._save_screen_hotkeys()
 
@@ -2408,10 +2448,7 @@ class App:
         if self._screen_recorder is not None:
             self.screen_hint.set("Finish or cancel recording first.")
             return
-        if target == "select":
-            self.select_hotkey_var.set("")
-        else:
-            self.capture_hotkey_var.set("")
+        self._screen_hotkey_var(target).set("")
         self._save_screen_hotkeys()
 
     def _hide_capture_border(self) -> None:
@@ -2468,22 +2505,39 @@ class App:
             self._save()
         self._register_hotkeys()
         if selector.result is not None:
-            self.status.set("Capturing. The blue border stays until you press the end hotkey.")
+            self.status.set("Capturing. Press the capture hotkey to copy the area, or end to stop.")
         else:
             self._show_screen_hotkeys()
             self.status.set("Area selection cancelled.")
 
-    def _end_screen_capture(self) -> None:
+    def _copy_capture_area(self) -> None:
         if not self._capturing or self._region is None:
-            self.status.set("No screen capture is running.")
+            self.status.set("Start a capture and choose an area first.")
+            self._notify("Start a capture first.")
             return
         region = self._region
         self._hide_capture_border()
-        self._capturing = False
-        self._show_screen_hotkeys()
         self.root.update_idletasks()
         time.sleep(0.05)
         self._copy_region(region)
+        if self._capturing and self._region is not None:
+            try:
+                self._show_capture_border()
+            except OSError:
+                logging.exception("Could not restore the capture border")
+                self._capturing = False
+                self._show_screen_hotkeys()
+                self.status.set("Copied, but the blue border could not be restored.")
+
+    def _end_screen_capture(self) -> None:
+        if not self._capturing:
+            self.status.set("No screen capture is running.")
+            return
+        self._hide_capture_border()
+        self._capturing = False
+        self._show_screen_hotkeys()
+        self.status.set("Screen capture ended.")
+        self._notify("Screen capture ended.")
 
     def _copy_region(self, region: tuple[int, int, int, int]) -> None:
         left, top, width, height = region
@@ -2797,7 +2851,7 @@ class App:
         if self.status.get().startswith("Pasted") or self.status.get().startswith("Paste"):
             return
         if count == 0:
-            if self._select_hotkey or self._capture_hotkey:
+            if self._select_hotkey or self._capture_hotkey or self._end_hotkey:
                 self.status.set("Screen capture is ready.")
             else:
                 self.status.set("No hotkeys yet. Add one, then hide this window and try it.")
@@ -2812,6 +2866,8 @@ class App:
             items.append((self._select_hotkey, SCREEN_SELECT))
         if self._capture_hotkey:
             items.append((self._capture_hotkey, SCREEN_CAPTURE))
+        if self._end_hotkey:
+            items.append((self._end_hotkey, SCREEN_END))
         failed = self._router.set_bindings(items)
         if failed:
             self.status.set("Could not register: " + ", ".join(failed))
@@ -2835,6 +2891,9 @@ class App:
                     self.root.after(0, self._choose_capture_area)
                     continue
                 if path == SCREEN_CAPTURE:
+                    self.root.after(0, self._copy_capture_area)
+                    continue
+                if path == SCREEN_END:
                     self.root.after(0, self._end_screen_capture)
                     continue
                 self._paste_file(path)
