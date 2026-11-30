@@ -47,7 +47,7 @@ except ImportError:
     )
     raise SystemExit(1)
 
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.2.1"
 APP_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = APP_DIR / "bindings.json"
 LOG_PATH = APP_DIR / "autokey.log"
@@ -1478,6 +1478,7 @@ class App:
         self._region: tuple[int, int, int, int] | None = None
         self._area_window: AreaSelector | None = None
         self._screen_recorder: HotkeyCapture | None = None
+        self._screen_record_target = ""
         self._router = HotkeyRouter(self._enqueue)
         self._queue: queue.Queue[str | None] = queue.Queue()
         self._worker = threading.Thread(target=self._paste_loop, name="autokey-paste", daemon=True)
@@ -1490,6 +1491,7 @@ class App:
         self.select_hotkey_var = tk.StringVar(value="")
         self.capture_hotkey_var = tk.StringVar(value="")
         self.region_var = tk.StringVar(value="No area selected.")
+        self.screen_hint = tk.StringVar(value="Click Record and press the keys, or type a combo such as ctrl+alt+1.")
         self.server_var = tk.StringVar(value=DEFAULT_SERVER)
         self.email_var = tk.StringVar(value="")
         self.password_var = tk.StringVar(value="")
@@ -1654,21 +1656,26 @@ class App:
         capture_form = ttk.Frame(capture)
         capture_form.pack(anchor="w", fill="x")
         ttk.Label(capture_form, text="Area hotkey").grid(row=0, column=0, sticky="w", pady=4)
-        ttk.Entry(capture_form, textvariable=self.select_hotkey_var, width=28).grid(row=0, column=1, sticky="w", padx=(12, 0), pady=4)
-        ttk.Button(capture_form, text="Record", width=10, command=lambda: self._record_screen_hotkey("select")).grid(
-            row=0, column=2, padx=(8, 0), pady=4
+        self.select_hotkey_entry = ttk.Entry(capture_form, textvariable=self.select_hotkey_var, width=28)
+        self.select_hotkey_entry.grid(row=0, column=1, sticky="w", padx=(12, 0), pady=4)
+        self.select_record_button = ttk.Button(
+            capture_form, text="Record", width=10, command=lambda: self._toggle_screen_record("select")
         )
+        self.select_record_button.grid(row=0, column=2, padx=(8, 0), pady=4)
         ttk.Button(capture_form, text="Clear", width=10, command=lambda: self._clear_screen_hotkey("select")).grid(
             row=0, column=3, padx=(8, 0), pady=4
         )
         ttk.Label(capture_form, text="Capture hotkey").grid(row=1, column=0, sticky="w", pady=4)
-        ttk.Entry(capture_form, textvariable=self.capture_hotkey_var, width=28).grid(row=1, column=1, sticky="w", padx=(12, 0), pady=4)
-        ttk.Button(capture_form, text="Record", width=10, command=lambda: self._record_screen_hotkey("capture")).grid(
-            row=1, column=2, padx=(8, 0), pady=4
+        self.capture_hotkey_entry = ttk.Entry(capture_form, textvariable=self.capture_hotkey_var, width=28)
+        self.capture_hotkey_entry.grid(row=1, column=1, sticky="w", padx=(12, 0), pady=4)
+        self.capture_record_button = ttk.Button(
+            capture_form, text="Record", width=10, command=lambda: self._toggle_screen_record("capture")
         )
+        self.capture_record_button.grid(row=1, column=2, padx=(8, 0), pady=4)
         ttk.Button(capture_form, text="Clear", width=10, command=lambda: self._clear_screen_hotkey("capture")).grid(
             row=1, column=3, padx=(8, 0), pady=4
         )
+        ttk.Label(capture, textvariable=self.screen_hint, style="Hint.TLabel", wraplength=760).pack(anchor="w", pady=(8, 0))
         ttk.Button(capture, text="Save hotkeys", command=self._save_screen_hotkeys, width=16).pack(anchor="w", pady=(8, 12))
         ttk.Label(capture, textvariable=self.region_var).pack(anchor="w")
         ttk.Label(
@@ -2154,6 +2161,9 @@ class App:
         return text
 
     def _save_screen_hotkeys(self) -> None:
+        if self._screen_recorder is not None:
+            self.screen_hint.set("Finish or cancel recording first.")
+            return
         typed_select = self._screen_field_text("select")
         typed_capture = self._screen_field_text("capture")
         select = self._clean_screen_hotkey(typed_select)
@@ -2191,37 +2201,68 @@ class App:
         self._register_hotkeys()
         self.status.set("Screen capture hotkeys saved.")
 
-    def _record_screen_hotkey(self, target: str) -> None:
-        if self._screen_recorder is not None or self._area_window is not None:
+    def _screen_after(self, callback) -> None:
+        try:
+            self.root.after(0, callback)
+        except tk.TclError:
+            pass
+
+    def _screen_record_widgets(self, target: str):
+        if target == "select":
+            return self.select_hotkey_entry, self.select_record_button, self.capture_record_button
+        return self.capture_hotkey_entry, self.capture_record_button, self.select_record_button
+
+    def _end_screen_record_ui(self) -> None:
+        self.select_hotkey_entry.configure(state="normal")
+        self.capture_hotkey_entry.configure(state="normal")
+        self.select_record_button.configure(text="Record", state="normal")
+        self.capture_record_button.configure(text="Record", state="normal")
+
+    def _toggle_screen_record(self, target: str) -> None:
+        if self._area_window is not None:
+            return
+        if self._screen_recorder is not None:
+            if self._screen_record_target != target:
+                return
+            self._screen_recorder.stop()
+            self._screen_recorder = None
+            self._end_screen_record_ui()
+            self._register_hotkeys()
+            self.screen_hint.set("Recording cancelled.")
             return
         self._suspend_hotkeys()
-        var = self.select_hotkey_var if target == "select" else self.capture_hotkey_var
-        var.set("Press the hotkey… Esc cancels")
-
-        def finish(combo: str) -> None:
-            self.root.after(0, lambda: self._finish_screen_record(target, combo))
-
-        def cancel() -> None:
-            self.root.after(0, lambda: self._finish_screen_record(target, None))
-
-        self._screen_recorder = HotkeyCapture(finish, cancel)
+        self._screen_record_target = target
+        entry, button, other_button = self._screen_record_widgets(target)
+        button.configure(text="Cancel")
+        entry.configure(state="disabled")
+        other_button.configure(state="disabled")
+        self._screen_recorder = HotkeyCapture(
+            self._screen_after,
+            lambda hotkey: self._screen_recorded(target, hotkey),
+            self._screen_record_cancelled,
+            self.screen_hint.set,
+        )
         self._screen_recorder.start()
 
-    def _finish_screen_record(self, target: str, combo: str | None) -> None:
-        recorder = self._screen_recorder
+    def _screen_recorded(self, target: str, hotkey: str) -> None:
         self._screen_recorder = None
-        if recorder is not None:
-            recorder.stop()
-        if not combo:
-            self._show_screen_hotkeys()
-            self._register_hotkeys()
-            self.status.set("Hotkey recording cancelled.")
-            return
+        self._end_screen_record_ui()
         var = self.select_hotkey_var if target == "select" else self.capture_hotkey_var
-        var.set(combo)
+        var.set(hotkey)
+        self.screen_hint.set(f"Recorded {pretty_hotkey(hotkey)}.")
         self._save_screen_hotkeys()
 
+    def _screen_record_cancelled(self) -> None:
+        self._screen_recorder = None
+        self._end_screen_record_ui()
+        self._show_screen_hotkeys()
+        self._register_hotkeys()
+        self.screen_hint.set("Recording cancelled.")
+
     def _clear_screen_hotkey(self, target: str) -> None:
+        if self._screen_recorder is not None:
+            self.screen_hint.set("Finish or cancel recording first.")
+            return
         if target == "select":
             self.select_hotkey_var.set("")
         else:
