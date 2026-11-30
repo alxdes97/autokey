@@ -7,6 +7,9 @@ Exit is only on the tray menu.
 A hotkey copies that file's text into the focused box, then puts back whatever
 was on the clipboard before the paste.
 
+Two more hotkeys stay on this PC. One lets you drag a screen rectangle.
+The other copies that rectangle onto the clipboard as an image.
+
 The Meetings tab signs in to Job Tracker. The server decides which interviews
 in the next hour are due, and AutoKey shows those reminders.
 
@@ -44,7 +47,7 @@ except ImportError:
     )
     raise SystemExit(1)
 
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.2.0"
 APP_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = APP_DIR / "bindings.json"
 LOG_PATH = APP_DIR / "autokey.log"
@@ -65,6 +68,7 @@ REMIND_CLOSE_EVERY = timedelta(minutes=5)
 REMIND_POLL_SECONDS = 30
 
 CF_UNICODETEXT = 13
+CF_DIB = 8
 GMEM_MOVEABLE = 0x0002
 KEYEVENTF_KEYUP = 0x0002
 KEYEVENTF_EXTENDEDKEY = 0x0001
@@ -127,6 +131,15 @@ user32.MessageBoxW.argtypes = [wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR
 user32.MessageBoxW.restype = ctypes.c_int
 user32.MessageBeep.argtypes = [wintypes.UINT]
 user32.MessageBeep.restype = wintypes.BOOL
+user32.GetSystemMetrics.argtypes = [ctypes.c_int]
+user32.GetSystemMetrics.restype = ctypes.c_int
+
+SM_XVIRTUALSCREEN = 76
+SM_YVIRTUALSCREEN = 77
+SM_CXVIRTUALSCREEN = 78
+SM_CYVIRTUALSCREEN = 79
+SCREEN_SELECT = "::autokey-select-area"
+SCREEN_CAPTURE = "::autokey-capture-area"
 
 kernel32.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
 kernel32.GlobalAlloc.restype = wintypes.HGLOBAL
@@ -307,6 +320,36 @@ def set_clipboard_text(text: str) -> None:
             raise OSError("Could not place text on the clipboard")
     finally:
         user32.CloseClipboard()
+
+
+def set_clipboard_image(image) -> None:
+    """Put a bitmap on the clipboard so other apps can paste it."""
+    import io
+
+    rgb = image.convert("RGB")
+    buffer = io.BytesIO()
+    rgb.save(buffer, format="BMP")
+    data = buffer.getvalue()[14:]
+    if len(data) < 40:
+        raise OSError("Could not build the clipboard image")
+    if not _open_clipboard():
+        raise OSError("Could not open the clipboard")
+    try:
+        if not user32.EmptyClipboard():
+            raise OSError("Could not empty the clipboard")
+        if not _set_format(CF_DIB, data):
+            raise OSError("Could not place the image on the clipboard")
+    finally:
+        user32.CloseClipboard()
+
+
+def virtual_screen() -> tuple[int, int, int, int]:
+    return (
+        int(user32.GetSystemMetrics(SM_XVIRTUALSCREEN)),
+        int(user32.GetSystemMetrics(SM_YVIRTUALSCREEN)),
+        int(user32.GetSystemMetrics(SM_CXVIRTUALSCREEN)),
+        int(user32.GetSystemMetrics(SM_CYVIRTUALSCREEN)),
+    )
 
 
 def restore_clipboard(items: list[tuple[int, bytes]] | None) -> bool:
@@ -1345,6 +1388,76 @@ class MeetingAlert(tk.Toplevel):
             logging.exception("Could not play the reminder sound")
 
 
+class AreaSelector(tk.Toplevel):
+    """Fullscreen drag rectangle. Esc cancels. A drag of at least 8 pixels is kept."""
+
+    def __init__(self, master: tk.Misc) -> None:
+        super().__init__(master)
+        self.result: tuple[int, int, int, int] | None = None
+        self.overrideredirect(True)
+        self.attributes("-topmost", True)
+        self.attributes("-alpha", 0.35)
+        self.configure(bg="black", cursor="crosshair")
+        vx, vy, vw, vh = virtual_screen()
+        self.geometry(f"{max(vw, 1)}x{max(vh, 1)}+{vx}+{vy}")
+        self.canvas = tk.Canvas(self, bg="black", highlightthickness=0, cursor="crosshair")
+        self.canvas.pack(fill="both", expand=True)
+        self._start: tuple[int, int] | None = None
+        self._origin: tuple[int, int] = (0, 0)
+        self._rect = None
+        self.canvas.bind("<ButtonPress-1>", self._press)
+        self.canvas.bind("<B1-Motion>", self._drag)
+        self.canvas.bind("<ButtonRelease-1>", self._release)
+        self.bind("<Escape>", self._cancel)
+        self.after(30, self._raise)
+        self.grab_set()
+
+    def _raise(self) -> None:
+        try:
+            self.lift()
+            self.focus_force()
+        except tk.TclError:
+            pass
+
+    def _press(self, event) -> None:
+        self._start = (event.x_root, event.y_root)
+        self._origin = (event.x, event.y)
+        if self._rect is not None:
+            self.canvas.delete(self._rect)
+        self._rect = self.canvas.create_rectangle(
+            event.x, event.y, event.x, event.y, outline="#7eb6ff", width=2
+        )
+
+    def _drag(self, event) -> None:
+        if self._start is None or self._rect is None:
+            return
+        self.canvas.coords(self._rect, self._origin[0], self._origin[1], event.x, event.y)
+
+    def _release(self, event) -> None:
+        if self._start is None:
+            return
+        x1, y1 = self._start
+        left, right = sorted((x1, event.x_root))
+        top, bottom = sorted((y1, event.y_root))
+        width = right - left
+        height = bottom - top
+        if width < 8 or height < 8:
+            return
+        self.result = (left, top, width, height)
+        self._close()
+
+    def _cancel(self, _event=None) -> None:
+        self.result = None
+        self._close()
+
+    def _close(self) -> None:
+        try:
+            self.grab_release()
+        except tk.TclError:
+            pass
+        self.destroy()
+
+
 class App:
     def __init__(self) -> None:
         ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("AutoKey.TextHotkeys")
@@ -1360,6 +1473,11 @@ class App:
         self._pairs: list[tuple[str, str]] = []
         self._pair_lock = threading.Lock()
         self._transform_on = False
+        self._select_hotkey = ""
+        self._capture_hotkey = ""
+        self._region: tuple[int, int, int, int] | None = None
+        self._area_window: AreaSelector | None = None
+        self._screen_recorder: HotkeyCapture | None = None
         self._router = HotkeyRouter(self._enqueue)
         self._queue: queue.Queue[str | None] = queue.Queue()
         self._worker = threading.Thread(target=self._paste_loop, name="autokey-paste", daemon=True)
@@ -1369,6 +1487,9 @@ class App:
         self.status = tk.StringVar(value="No hotkeys yet.")
         self.start_with_windows = tk.BooleanVar(value=False)
         self.transform_enabled = tk.BooleanVar(value=False)
+        self.select_hotkey_var = tk.StringVar(value="")
+        self.capture_hotkey_var = tk.StringVar(value="")
+        self.region_var = tk.StringVar(value="No area selected.")
         self.server_var = tk.StringVar(value=DEFAULT_SERVER)
         self.email_var = tk.StringVar(value="")
         self.password_var = tk.StringVar(value="")
@@ -1521,6 +1642,41 @@ class App:
         ttk.Button(pair_buttons, text="Add", command=self.add_pair, width=10).pack(side="left")
         ttk.Button(pair_buttons, text="Edit", command=self.edit_pair, width=10).pack(side="left", padx=(8, 0))
         ttk.Button(pair_buttons, text="Remove", command=self.remove_pair, width=10).pack(side="left", padx=(8, 0))
+
+        capture = ttk.Frame(self.notebook, padding=8)
+        self.notebook.add(capture, text="Screen capture")
+        ttk.Label(
+            capture,
+            text="Record one hotkey to drag the area, and another to copy that area to the clipboard. Both stay on this PC.",
+            style="Hint.TLabel",
+            wraplength=760,
+        ).pack(anchor="w", pady=(0, 10))
+        capture_form = ttk.Frame(capture)
+        capture_form.pack(anchor="w", fill="x")
+        ttk.Label(capture_form, text="Area hotkey").grid(row=0, column=0, sticky="w", pady=4)
+        ttk.Entry(capture_form, textvariable=self.select_hotkey_var, width=28).grid(row=0, column=1, sticky="w", padx=(12, 0), pady=4)
+        ttk.Button(capture_form, text="Record", width=10, command=lambda: self._record_screen_hotkey("select")).grid(
+            row=0, column=2, padx=(8, 0), pady=4
+        )
+        ttk.Button(capture_form, text="Clear", width=10, command=lambda: self._clear_screen_hotkey("select")).grid(
+            row=0, column=3, padx=(8, 0), pady=4
+        )
+        ttk.Label(capture_form, text="Capture hotkey").grid(row=1, column=0, sticky="w", pady=4)
+        ttk.Entry(capture_form, textvariable=self.capture_hotkey_var, width=28).grid(row=1, column=1, sticky="w", padx=(12, 0), pady=4)
+        ttk.Button(capture_form, text="Record", width=10, command=lambda: self._record_screen_hotkey("capture")).grid(
+            row=1, column=2, padx=(8, 0), pady=4
+        )
+        ttk.Button(capture_form, text="Clear", width=10, command=lambda: self._clear_screen_hotkey("capture")).grid(
+            row=1, column=3, padx=(8, 0), pady=4
+        )
+        ttk.Button(capture, text="Save hotkeys", command=self._save_screen_hotkeys, width=16).pack(anchor="w", pady=(8, 12))
+        ttk.Label(capture, textvariable=self.region_var).pack(anchor="w")
+        ttk.Label(
+            capture,
+            text="Press the area hotkey, then drag a rectangle. Esc cancels. Press the capture hotkey to put that rectangle on the clipboard.",
+            style="Hint.TLabel",
+            wraplength=760,
+        ).pack(anchor="w", pady=(8, 0))
 
         meetings = ttk.Frame(self.notebook, padding=8)
         self.notebook.add(meetings, text="Meetings")
@@ -1900,7 +2056,9 @@ class App:
     def _edit(self, current: tuple[str, str] | None) -> None:
         self._suspend_hotkeys()
         try:
-            taken = {hotkey for hotkey, _path in self._bindings if current is None or hotkey != current[0]}
+            taken = self._occupied_hotkeys()
+            if current is not None:
+                taken.discard(current[0])
             dialog = BindingDialog(self.root, current, taken)
             self.root.wait_window(dialog)
             if dialog.result is None:
@@ -1920,6 +2078,216 @@ class App:
 
     def _hotkey_from_row(self, row_id: str) -> str:
         return row_id[3:]
+
+    def _occupied_hotkeys(self) -> set[str]:
+        used = {hotkey for hotkey, _path in self._bindings}
+        if self._select_hotkey:
+            used.add(self._select_hotkey)
+        if self._capture_hotkey:
+            used.add(self._capture_hotkey)
+        return used
+
+    def _show_screen_hotkeys(self) -> None:
+        self.select_hotkey_var.set(pretty_hotkey(self._select_hotkey) if self._select_hotkey else "")
+        self.capture_hotkey_var.set(pretty_hotkey(self._capture_hotkey) if self._capture_hotkey else "")
+        if self._region is None:
+            self.region_var.set("No area selected.")
+            return
+        left, top, width, height = self._region
+        self.region_var.set(f"Area: {width} × {height} at {left}, {top}")
+
+    def _screen_payload(self) -> dict:
+        payload: dict = {
+            "select_hotkey": self._select_hotkey,
+            "capture_hotkey": self._capture_hotkey,
+            "region": None,
+        }
+        if self._region is not None:
+            left, top, width, height = self._region
+            payload["region"] = {"x": left, "y": top, "width": width, "height": height}
+        return payload
+
+    def _apply_screen(self, data: dict) -> None:
+        block = data.get("screen_capture") or data.get("screenCapture") or {}
+        if not isinstance(block, dict):
+            return
+        select = self._clean_screen_hotkey(str(block.get("select_hotkey") or ""))
+        capture = self._clean_screen_hotkey(str(block.get("capture_hotkey") or ""))
+        used = {hotkey for hotkey, _path in self._bindings}
+        if select in used:
+            select = ""
+        if capture in used or (capture and capture == select):
+            capture = ""
+        self._select_hotkey = select
+        self._capture_hotkey = capture
+        self._region = None
+        region = block.get("region") or {}
+        if isinstance(region, dict):
+            try:
+                left = int(region["x"])
+                top = int(region["y"])
+                width = int(region["width"])
+                height = int(region["height"])
+            except (KeyError, TypeError, ValueError):
+                left = top = width = height = 0
+            if width >= 8 and height >= 8:
+                self._region = (left, top, width, height)
+        self._show_screen_hotkeys()
+
+    def _clean_screen_hotkey(self, text: str) -> str:
+        text = text.strip()
+        if not text:
+            return ""
+        try:
+            hotkey = normalize_hotkey(text)
+        except Exception:
+            return ""
+        if not hotkey or not is_bindable(hotkey):
+            return ""
+        return hotkey
+
+    def _screen_field_text(self, target: str) -> str:
+        var = self.select_hotkey_var if target == "select" else self.capture_hotkey_var
+        text = var.get().strip()
+        if text.startswith("Press the hotkey"):
+            return self._select_hotkey if target == "select" else self._capture_hotkey
+        return text
+
+    def _save_screen_hotkeys(self) -> None:
+        typed_select = self._screen_field_text("select")
+        typed_capture = self._screen_field_text("capture")
+        select = self._clean_screen_hotkey(typed_select)
+        capture = self._clean_screen_hotkey(typed_capture)
+        if typed_select and not select:
+            self._show_screen_hotkeys()
+            self._register_hotkeys()
+            messagebox.showerror("AutoKey", "The area hotkey needs a key, not only Ctrl, Alt, Shift, or Win.", parent=self.root)
+            return
+        if typed_capture and not capture:
+            self._show_screen_hotkeys()
+            self._register_hotkeys()
+            messagebox.showerror("AutoKey", "The capture hotkey needs a key, not only Ctrl, Alt, Shift, or Win.", parent=self.root)
+            return
+        file_hotkeys = {hotkey for hotkey, _path in self._bindings}
+        if select and select in file_hotkeys:
+            self._show_screen_hotkeys()
+            self._register_hotkeys()
+            messagebox.showerror("AutoKey", "That area hotkey is already used by a text file.", parent=self.root)
+            return
+        if capture and capture in file_hotkeys:
+            self._show_screen_hotkeys()
+            self._register_hotkeys()
+            messagebox.showerror("AutoKey", "That capture hotkey is already used by a text file.", parent=self.root)
+            return
+        if select and capture and select == capture:
+            self._show_screen_hotkeys()
+            self._register_hotkeys()
+            messagebox.showerror("AutoKey", "The area hotkey and the capture hotkey must be different.", parent=self.root)
+            return
+        self._select_hotkey = select
+        self._capture_hotkey = capture
+        self._show_screen_hotkeys()
+        self._save()
+        self._register_hotkeys()
+        self.status.set("Screen capture hotkeys saved.")
+
+    def _record_screen_hotkey(self, target: str) -> None:
+        if self._screen_recorder is not None or self._area_window is not None:
+            return
+        self._suspend_hotkeys()
+        var = self.select_hotkey_var if target == "select" else self.capture_hotkey_var
+        var.set("Press the hotkey… Esc cancels")
+
+        def finish(combo: str) -> None:
+            self.root.after(0, lambda: self._finish_screen_record(target, combo))
+
+        def cancel() -> None:
+            self.root.after(0, lambda: self._finish_screen_record(target, None))
+
+        self._screen_recorder = HotkeyCapture(finish, cancel)
+        self._screen_recorder.start()
+
+    def _finish_screen_record(self, target: str, combo: str | None) -> None:
+        recorder = self._screen_recorder
+        self._screen_recorder = None
+        if recorder is not None:
+            recorder.stop()
+        if not combo:
+            self._show_screen_hotkeys()
+            self._register_hotkeys()
+            self.status.set("Hotkey recording cancelled.")
+            return
+        var = self.select_hotkey_var if target == "select" else self.capture_hotkey_var
+        var.set(combo)
+        self._save_screen_hotkeys()
+
+    def _clear_screen_hotkey(self, target: str) -> None:
+        if target == "select":
+            self.select_hotkey_var.set("")
+        else:
+            self.capture_hotkey_var.set("")
+        self._save_screen_hotkeys()
+
+    def _choose_capture_area(self) -> None:
+        if self._area_window is not None or self._screen_recorder is not None:
+            return
+        was_visible = self.root.state() != "withdrawn"
+        saved_geometry = self.root.geometry()
+        self._suspend_hotkeys()
+        if not was_visible:
+            self.root.deiconify()
+            self.root.attributes("-alpha", 0)
+            self.root.update_idletasks()
+        self.status.set("Drag a rectangle. Esc cancels.")
+        selector = AreaSelector(self.root)
+        self._area_window = selector
+        try:
+            self.root.wait_window(selector)
+        finally:
+            self._area_window = None
+            if not was_visible:
+                try:
+                    self.root.attributes("-alpha", 1)
+                    self.root.geometry(saved_geometry)
+                    self.root.withdraw()
+                except tk.TclError:
+                    pass
+        if selector.result is not None:
+            self._region = selector.result
+            self._show_screen_hotkeys()
+            self._save()
+        self._register_hotkeys()
+        if selector.result is not None:
+            _left, _top, width, height = selector.result
+            self.status.set(f"Capture area saved: {width} × {height}.")
+        else:
+            self.status.set("Area selection cancelled.")
+
+    def _copy_capture_area(self) -> None:
+        region = self._region
+        if region is None:
+            self._set_status("Choose a capture area first.")
+            self._notify("Choose a capture area first.")
+            return
+        left, top, width, height = region
+        try:
+            from PIL import ImageGrab
+
+            bbox = (left, top, left + width, top + height)
+            try:
+                image = ImageGrab.grab(bbox=bbox, all_screens=True)
+            except TypeError:
+                image = ImageGrab.grab(bbox=bbox)
+            with CLIPBOARD_SILENCE:
+                set_clipboard_image(image)
+        except Exception:
+            logging.exception("Screen capture failed")
+            self._set_status("Could not copy that screen area.")
+            self._notify("Could not copy that screen area.")
+            return
+        logging.info("Copied screen area %s×%s at %s, %s", width, height, left, top)
+        self._set_status(f"Copied {width} × {height} to the clipboard.")
+        self._notify("Screen area copied.")
 
     def _read_config_lists(self, data: dict) -> tuple[list[tuple[str, str]], bool, list[tuple[str, str]]]:
         bindings = []
@@ -1985,6 +2353,7 @@ class App:
         try:
             data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
             self._apply_config(data)
+            self._apply_screen(data)
             tracker = data.get("job_tracker") or {}
             server = server_origin(str(tracker.get("server") or "")) or DEFAULT_SERVER
             email = str(tracker.get("email") or "")
@@ -2016,6 +2385,7 @@ class App:
         with self._tracker_lock:
             tracker = dict(self._tracker)
         payload = self._config_payload()
+        payload["screen_capture"] = self._screen_payload()
         payload["job_tracker"] = {
             "server": tracker.get("server") or DEFAULT_SERVER,
             "email": tracker.get("email") or "",
@@ -2110,6 +2480,7 @@ class App:
             return
         client = self._tracker_client()
         fallback = self._config_payload()
+        fallback["screen_capture"] = self._screen_payload()
 
         def work() -> None:
             payload = fallback
@@ -2120,6 +2491,7 @@ class App:
                         payload = {
                             "bindings": remote.get("bindings") or [],
                             "clipboard_transform": remote.get("clipboard_transform") or {"enabled": False, "pairs": []},
+                            "screen_capture": fallback.get("screen_capture") or {},
                         }
                 except Exception:
                     logging.exception("Could not export the server configuration")
@@ -2180,6 +2552,8 @@ class App:
 
             def apply() -> None:
                 self._apply_config(saved)
+                if isinstance(data.get("screen_capture"), dict) or isinstance(data.get("screenCapture"), dict):
+                    self._apply_screen(data)
                 self._write_local()
                 self._refresh_rows()
                 self._refresh_pairs()
@@ -2206,14 +2580,22 @@ class App:
         if self.status.get().startswith("Pasted") or self.status.get().startswith("Paste"):
             return
         if count == 0:
-            self.status.set("No hotkeys yet. Add one, then hide this window and try it.")
+            if self._select_hotkey or self._capture_hotkey:
+                self.status.set("Screen capture is ready.")
+            else:
+                self.status.set("No hotkeys yet. Add one, then hide this window and try it.")
         elif count == 1:
             self.status.set("1 hotkey active.")
         else:
             self.status.set(f"{count} hotkeys active.")
 
     def _register_hotkeys(self) -> None:
-        failed = self._router.set_bindings(self._bindings)
+        items = list(self._bindings)
+        if self._select_hotkey:
+            items.append((self._select_hotkey, SCREEN_SELECT))
+        if self._capture_hotkey:
+            items.append((self._capture_hotkey, SCREEN_CAPTURE))
+        failed = self._router.set_bindings(items)
         if failed:
             self.status.set("Could not register: " + ", ".join(failed))
         else:
@@ -2232,6 +2614,12 @@ class App:
             try:
                 if path is None:
                     return
+                if path == SCREEN_SELECT:
+                    self.root.after(0, self._choose_capture_area)
+                    continue
+                if path == SCREEN_CAPTURE:
+                    self._copy_capture_area()
+                    continue
                 self._paste_file(path)
             except Exception as exc:
                 logging.exception("Paste failed")
