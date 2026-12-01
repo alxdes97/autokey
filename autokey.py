@@ -48,7 +48,9 @@ except ImportError:
     )
     raise SystemExit(1)
 
-APP_VERSION = "1.3.1"
+APP_VERSION = "1.4.0"
+RELEASE_KEY = "autokey"
+UPDATE_CHECK_SECONDS = 20 * 60
 APP_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = APP_DIR / "bindings.json"
 LOG_PATH = APP_DIR / "autokey.log"
@@ -1552,6 +1554,87 @@ class MeetingReminder:
         threading.Thread(target=work, name="autokey-ack", daemon=True).start()
 
 
+def update_message(latest: str) -> str:
+    return (
+        f"This AutoKey is version {APP_VERSION}.\n"
+        f"Version {latest} is the latest. Update AutoKey and start it again."
+    )
+
+
+class UpdateChecker:
+    """Asks Job Tracker for the latest AutoKey version every 20 minutes."""
+
+    def __init__(self, settings, on_outdated) -> None:
+        self._settings = settings
+        self._on_outdated = on_outdated
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._loop, name="autokey-update", daemon=True)
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+
+    def _loop(self) -> None:
+        while not self._stop.is_set():
+            self.check()
+            self._stop.wait(UPDATE_CHECK_SECONDS)
+
+    def check(self) -> None:
+        server = self._settings().get("server") or DEFAULT_SERVER
+        client = JobTrackerClient(server, "", "")
+        try:
+            report = client._request(
+                "POST",
+                f"/extensions/{RELEASE_KEY}/report",
+                {"version": APP_VERSION},
+                auth=False,
+            )
+        except Exception as exc:
+            logging.warning("Could not check for an AutoKey update: %s", exc)
+            return
+        latest = str(report.get("version") or "").strip()
+        if report.get("update") and latest:
+            logging.info("AutoKey %s is out of date; the latest is %s", APP_VERSION, latest)
+            self._on_outdated(latest)
+
+
+class UpdateAlert(tk.Toplevel):
+    def __init__(self, master: tk.Misc, latest: str) -> None:
+        super().__init__(master)
+        self.title("Update AutoKey")
+        self.attributes("-topmost", True)
+        self.resizable(False, False)
+        self.configure(padx=16, pady=14)
+        self.body = tk.Label(
+            self,
+            justify="left",
+            anchor="nw",
+            fg=MISSING_PROCESS_COLOR,
+            font=("Segoe UI", 11, "bold"),
+            wraplength=420,
+        )
+        self.body.pack(anchor="w")
+        ttk.Button(self, text="Dismiss", command=self.destroy, width=12).pack(anchor="e", pady=(12, 0))
+        self.refresh(latest)
+
+    def refresh(self, latest: str) -> None:
+        self.body.configure(text=update_message(latest))
+        self.deiconify()
+        self.update_idletasks()
+        width = max(self.winfo_reqwidth(), 360)
+        height = self.winfo_reqheight()
+        x = max(0, self.winfo_screenwidth() - width - 24)
+        self.geometry(f"{width}x{height}+{x}+24")
+        self.attributes("-topmost", True)
+        self.lift()
+        try:
+            user32.MessageBeep(MB_ICONINFORMATION)
+        except Exception:
+            logging.exception("Could not play the update sound")
+
+
 class MeetingAlert(tk.Toplevel):
     def __init__(self, master: tk.Misc, text: str, missing: list[str] | None = None) -> None:
         super().__init__(master)
@@ -1730,6 +1813,7 @@ class App:
         self._tracker_lock = threading.Lock()
         self._tracker = {"server": DEFAULT_SERVER, "email": "", "password": "", "token": "", "name": ""}
         self._alert: MeetingAlert | None = None
+        self._update_alert: UpdateAlert | None = None
         self._apply_style()
         self._build()
         self._load()
@@ -1747,6 +1831,26 @@ class App:
         )
         self._reminders.use_token(self._tracker_settings().get("token") or "")
         self._reminders.start()
+        self._updates = UpdateChecker(self._tracker_settings, self._on_outdated)
+        self._updates.start()
+
+    def _on_outdated(self, latest: str) -> None:
+        def show() -> None:
+            if self._quitting:
+                return
+            if self._update_alert is not None:
+                try:
+                    if self._update_alert.winfo_exists():
+                        self._update_alert.refresh(latest)
+                        return
+                except tk.TclError:
+                    pass
+            self._update_alert = UpdateAlert(self.root, latest)
+
+        try:
+            self.root.after(0, show)
+        except (tk.TclError, RuntimeError):
+            logging.exception("Could not schedule the update notice")
 
     def _center(self, window: tk.Misc, width: int, height: int) -> None:
         window.update_idletasks()
@@ -2262,6 +2366,7 @@ class App:
 
     def _shutdown(self) -> None:
         self._reminders.stop()
+        self._updates.stop()
         self._watcher.stop()
         self._worker.join(timeout=5)
         self._hide_capture_border()
