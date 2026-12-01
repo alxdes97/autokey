@@ -67,6 +67,12 @@ REMIND_EVERY = timedelta(minutes=15)
 REMIND_SOON_EVERY = timedelta(minutes=10)
 REMIND_CLOSE_EVERY = timedelta(minutes=5)
 REMIND_POLL_SECONDS = 30
+# Programs that must be running during an interview: (name shown, accepted process names).
+MEETING_PROCESSES = (
+    ("Capture2Text.exe", ("capture2text.exe", "capture2texe.exe")),
+    ("krisp.exe", ("krisp.exe",)),
+)
+MISSING_PROCESS_COLOR = "#d32f2f"
 
 CF_UNICODETEXT = 13
 CF_DIB = 8
@@ -210,6 +216,34 @@ kernel32.CreateMutexW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWS
 kernel32.CreateMutexW.restype = wintypes.HANDLE
 kernel32.SetLastError.argtypes = [wintypes.DWORD]
 kernel32.SetLastError.restype = None
+
+TH32CS_SNAPPROCESS = 0x00000002
+INVALID_HANDLE_VALUE = wintypes.HANDLE(-1).value
+
+
+class PROCESSENTRY32W(ctypes.Structure):
+    _fields_ = [
+        ("dwSize", wintypes.DWORD),
+        ("cntUsage", wintypes.DWORD),
+        ("th32ProcessID", wintypes.DWORD),
+        ("th32DefaultHeapID", ctypes.c_size_t),
+        ("th32ModuleID", wintypes.DWORD),
+        ("cntThreads", wintypes.DWORD),
+        ("th32ParentProcessID", wintypes.DWORD),
+        ("pcPriClassBase", ctypes.c_long),
+        ("dwFlags", wintypes.DWORD),
+        ("szExeFile", wintypes.WCHAR * 260),
+    ]
+
+
+kernel32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+kernel32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+kernel32.Process32FirstW.restype = wintypes.BOOL
+kernel32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+kernel32.Process32NextW.restype = wintypes.BOOL
+kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+kernel32.CloseHandle.restype = wintypes.BOOL
 
 _instance_mutex = None
 
@@ -1305,6 +1339,39 @@ def meeting_alert_text(meeting: dict, now: datetime) -> str:
     return "\n".join(lines)
 
 
+def running_process_names() -> set[str]:
+    """Lower-case executable names of every running process."""
+    snapshot = kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+    if not snapshot or snapshot == INVALID_HANDLE_VALUE:
+        raise OSError(ctypes.get_last_error(), "Could not list running programs")
+    names: set[str] = set()
+    try:
+        entry = PROCESSENTRY32W()
+        entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+        ok = kernel32.Process32FirstW(snapshot, ctypes.byref(entry))
+        while ok:
+            names.add(entry.szExeFile.casefold())
+            ok = kernel32.Process32NextW(snapshot, ctypes.byref(entry))
+    finally:
+        kernel32.CloseHandle(snapshot)
+    return names
+
+
+def missing_meeting_processes(running: set[str] | None = None) -> list[str]:
+    """Names of the interview programs that are not running."""
+    if running is None:
+        try:
+            running = running_process_names()
+        except OSError:
+            logging.exception("Could not check the interview programs")
+            return []
+    return [label for label, names in MEETING_PROCESSES if not any(name in running for name in names)]
+
+
+def missing_processes_text(missing: list[str]) -> str:
+    return "\n".join(f"{label} is not running" for label in missing)
+
+
 class TrackerError(Exception):
     def __init__(self, message: str, status: int = 0) -> None:
         super().__init__(message)
@@ -1486,7 +1553,7 @@ class MeetingReminder:
 
 
 class MeetingAlert(tk.Toplevel):
-    def __init__(self, master: tk.Misc, text: str) -> None:
+    def __init__(self, master: tk.Misc, text: str, missing: list[str] | None = None) -> None:
         super().__init__(master)
         self.title("Upcoming interview")
         self.attributes("-topmost", True)
@@ -1501,12 +1568,31 @@ class MeetingAlert(tk.Toplevel):
             wraplength=420,
         )
         self.body.pack(anchor="w")
-        ttk.Button(self, text="Dismiss", command=self.destroy, width=12).pack(anchor="e", pady=(12, 0))
+        self.warning = tk.Label(
+            self,
+            justify="left",
+            anchor="nw",
+            fg=MISSING_PROCESS_COLOR,
+            font=("Segoe UI", 11, "bold"),
+            wraplength=420,
+        )
+        self.dismiss = ttk.Button(self, text="Dismiss", command=self.destroy, width=12)
+        self.dismiss.pack(anchor="e", pady=(12, 0))
+        self._show_missing(missing or [])
         self._place()
         self._beep()
 
-    def refresh(self, text: str) -> None:
+    def _show_missing(self, missing: list[str]) -> None:
+        if missing:
+            self.warning.configure(text=missing_processes_text(missing))
+            if not self.warning.winfo_ismapped():
+                self.warning.pack(anchor="w", pady=(12, 0), before=self.dismiss)
+        else:
+            self.warning.pack_forget()
+
+    def refresh(self, text: str, missing: list[str] | None = None) -> None:
         self.body.configure(text=text)
+        self._show_missing(missing or [])
         self.attributes("-topmost", True)
         self.deiconify()
         self._place()
@@ -2081,10 +2167,13 @@ class App:
         logging.info("Showing a reminder for %s interview(s)", len(meetings))
         text = "\n\n".join(meeting_alert_text(meeting, now) for meeting in meetings)
         ids = [str(meeting.get("interviewId")) for meeting in meetings if meeting.get("interviewId")]
+        missing = missing_meeting_processes()
+        if missing:
+            logging.info("Interview programs not running: %s", ", ".join(missing))
 
         def show() -> None:
             try:
-                self._show_alert(text)
+                self._show_alert(text, missing)
             except tk.TclError:
                 logging.exception("Could not show the meeting reminder")
                 return
@@ -2096,15 +2185,15 @@ class App:
         except tk.TclError:
             logging.exception("Could not schedule the meeting reminder")
 
-    def _show_alert(self, text: str) -> None:
+    def _show_alert(self, text: str, missing: list[str] | None = None) -> None:
         if self._alert is not None:
             try:
                 if self._alert.winfo_exists():
-                    self._alert.refresh(text)
+                    self._alert.refresh(text, missing)
                     return
             except tk.TclError:
                 pass
-        self._alert = MeetingAlert(self.root, text)
+        self._alert = MeetingAlert(self.root, text, missing)
 
     def add_pair(self) -> None:
         self._edit_pair(None)
@@ -3070,6 +3159,14 @@ def self_test() -> None:
             raise SystemExit("alert text is missing the meeting details")
         if "Remaining: 40 minutes" not in alert:
             raise SystemExit("alert text is missing the remaining time")
+        if "python.exe" not in running_process_names() and "pythonw.exe" not in running_process_names():
+            raise SystemExit("the process list does not include this Python")
+        if missing_meeting_processes({"capture2text.exe", "krisp.exe"}):
+            raise SystemExit("running interview programs were reported missing")
+        if missing_meeting_processes({"krisp.exe"}) != ["Capture2Text.exe"]:
+            raise SystemExit("a stopped Capture2Text was not reported")
+        if missing_meeting_processes(set()) != ["Capture2Text.exe", "krisp.exe"]:
+            raise SystemExit("stopped interview programs were not reported")
         command = startup_command()
         if str(APP_DIR) not in command or "autokey" not in command.casefold():
             raise SystemExit("startup command is wrong")
