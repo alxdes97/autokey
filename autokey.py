@@ -1331,6 +1331,7 @@ def meeting_alert_text(meeting: dict, now: datetime) -> str:
         company,
         str(meeting.get("stepLabel") or "").strip() or interview_step_label(meeting.get("step") or 1),
         f"Interviewer: {interviewer_label(meeting)}",
+        f"Resume: {str(meeting.get('resume') or '').strip() or 'Not set'}",
     ]
     if title:
         lines.append(title)
@@ -3262,6 +3263,10 @@ def self_test() -> None:
         alert = meeting_alert_text(sample(40, "text"), now)
         if "Stride" not in alert or "2nd interview" not in alert or "Avery Chen" not in alert:
             raise SystemExit("alert text is missing the meeting details")
+        if "Resume: Not set" not in alert:
+            raise SystemExit("alert text is missing the resume line")
+        if "Resume: AI Engineer" not in meeting_alert_text({**sample(40, "resume"), "resume": "AI Engineer"}, now):
+            raise SystemExit("alert text is missing the resume name")
         if "Remaining: 40 minutes" not in alert:
             raise SystemExit("alert text is missing the remaining time")
         if "python.exe" not in running_process_names() and "pythonw.exe" not in running_process_names():
