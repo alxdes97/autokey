@@ -48,9 +48,11 @@ except ImportError:
     )
     raise SystemExit(1)
 
-APP_VERSION = "1.4.0"
+APP_VERSION = "1.5.0"
 RELEASE_KEY = "autokey"
 UPDATE_CHECK_SECONDS = 20 * 60
+STALE_CHECK_SECONDS = 3 * 60 * 60
+STALE_LIST_LIMIT = 15
 APP_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = APP_DIR / "bindings.json"
 LOG_PATH = APP_DIR / "autokey.log"
@@ -1399,6 +1401,11 @@ class JobTrackerClient:
             "upcoming": list(upcoming) if isinstance(upcoming, list) else [],
         }
 
+    def stale_jobs(self) -> list[dict]:
+        payload = self._authorized("GET", "/autokey/stale-jobs")
+        jobs = payload.get("jobs") if isinstance(payload, dict) else None
+        return [item for item in jobs if isinstance(item, dict)] if isinstance(jobs, list) else []
+
     def acknowledge(self, interview_ids: list[str]) -> None:
         ids = [str(item) for item in interview_ids if item]
         if ids:
@@ -1636,6 +1643,118 @@ class UpdateAlert(tk.Toplevel):
             logging.exception("Could not play the update sound")
 
 
+def days_label(days: int) -> str:
+    return "1 day ago" if days == 1 else f"{days} days ago"
+
+
+def stale_jobs_text(jobs: list[dict]) -> str:
+    blocks = []
+    for job in jobs[:STALE_LIST_LIMIT]:
+        company = str(job.get("companyName") or "").strip() or "Company"
+        title = str(job.get("jobTitle") or "").strip()
+        when = parse_server_time(job.get("lastModifiedAt"))
+        try:
+            days = int(job.get("daysSince") or 0)
+        except (TypeError, ValueError):
+            days = 0
+        heading = f"{company} - {title}" if title else company
+        modified = format_local_time(when) if when else "Unknown"
+        blocks.append(f"{heading}\nLast modified: {modified} ({days_label(days)})")
+    extra = len(jobs) - STALE_LIST_LIMIT
+    if extra > 0:
+        blocks.append(f"...and {extra} more")
+    return "\n\n".join(blocks)
+
+
+class StaleJobChecker:
+    """Every 3 hours, asks Job Tracker which jobs' interviews have not changed for a week."""
+
+    def __init__(self, settings, on_stale, on_token=None) -> None:
+        self._settings = settings
+        self._on_stale = on_stale
+        self._on_token = on_token
+        self._stop = threading.Event()
+        self._lock = threading.Lock()
+        self._thread = threading.Thread(target=self._loop, name="autokey-stale-jobs", daemon=True)
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+
+    def check_soon(self) -> None:
+        threading.Thread(target=self.check, name="autokey-stale-now", daemon=True).start()
+
+    def _loop(self) -> None:
+        while not self._stop.is_set():
+            self.check()
+            self._stop.wait(STALE_CHECK_SECONDS)
+
+    def check(self) -> None:
+        if not self._lock.acquire(blocking=False):
+            return
+        try:
+            settings = self._settings()
+            server = settings.get("server") or ""
+            email = settings.get("email") or ""
+            password = settings.get("password") or ""
+            if not api_root(server) or not email or not password:
+                return
+            token = settings.get("token") or ""
+            client = JobTrackerClient(server, email, password, token)
+            try:
+                jobs = client.stale_jobs()
+            except Exception as exc:
+                logging.warning("Could not check for quiet jobs: %s", exc)
+                return
+            if self._on_token and client.token and client.token != token:
+                self._on_token(client.token)
+            if jobs:
+                logging.info("%s job(s) have had no interview change for a week", len(jobs))
+                self._on_stale(jobs)
+        finally:
+            self._lock.release()
+
+
+class StaleJobsAlert(tk.Toplevel):
+    def __init__(self, master: tk.Misc, jobs: list[dict]) -> None:
+        super().__init__(master)
+        self.title("Jobs to follow up")
+        self.attributes("-topmost", True)
+        self.resizable(False, False)
+        self.configure(padx=16, pady=14)
+        self.heading = tk.Label(self, justify="left", anchor="nw", font=("Segoe UI", 11, "bold"))
+        self.heading.pack(anchor="w")
+        self.body = tk.Label(
+            self,
+            justify="left",
+            anchor="nw",
+            font=("Segoe UI", 10),
+            wraplength=440,
+        )
+        self.body.pack(anchor="w", pady=(8, 0))
+        ttk.Button(self, text="Dismiss", command=self.destroy, width=12).pack(anchor="e", pady=(12, 0))
+        self.refresh(jobs)
+
+    def refresh(self, jobs: list[dict]) -> None:
+        count = len(jobs)
+        noun = "job has" if count == 1 else "jobs have"
+        self.heading.configure(text=f"{count} {noun} had no interview update for over a week")
+        self.body.configure(text=stale_jobs_text(jobs))
+        self.deiconify()
+        self.update_idletasks()
+        width = max(self.winfo_reqwidth(), 380)
+        height = min(self.winfo_reqheight(), self.winfo_screenheight() - 120)
+        self.geometry(f"{width}x{height}+24+24")
+        self.attributes("-topmost", True)
+        self.lift()
+        try:
+            user32.MessageBeep(MB_ICONINFORMATION)
+        except Exception:
+            logging.exception("Could not play the follow-up sound")
+
+
 class MeetingAlert(tk.Toplevel):
     def __init__(self, master: tk.Misc, text: str, missing: list[str] | None = None) -> None:
         super().__init__(master)
@@ -1815,6 +1934,7 @@ class App:
         self._tracker = {"server": DEFAULT_SERVER, "email": "", "password": "", "token": "", "name": ""}
         self._alert: MeetingAlert | None = None
         self._update_alert: UpdateAlert | None = None
+        self._stale_alert: StaleJobsAlert | None = None
         self._apply_style()
         self._build()
         self._load()
@@ -1834,6 +1954,26 @@ class App:
         self._reminders.start()
         self._updates = UpdateChecker(self._tracker_settings, self._on_outdated)
         self._updates.start()
+        self._stale = StaleJobChecker(self._tracker_settings, self._on_stale_jobs, self._on_tracker_token)
+        self._stale.start()
+
+    def _on_stale_jobs(self, jobs: list[dict]) -> None:
+        def show() -> None:
+            if self._quitting:
+                return
+            if self._stale_alert is not None:
+                try:
+                    if self._stale_alert.winfo_exists():
+                        self._stale_alert.refresh(jobs)
+                        return
+                except tk.TclError:
+                    pass
+            self._stale_alert = StaleJobsAlert(self.root, jobs)
+
+        try:
+            self.root.after(0, show)
+        except (tk.TclError, RuntimeError):
+            logging.exception("Could not schedule the follow-up notice")
 
     def _on_outdated(self, latest: str) -> None:
         def show() -> None:
@@ -2226,6 +2366,7 @@ class App:
         self.meeting_status.set("Checking interviews...")
         logging.info("Signed in to Job Tracker as %s", email)
         self._reminders.check_soon()
+        self._stale.check_soon()
         self._sync_config_from_server()
 
     def sign_out(self) -> None:
@@ -2368,6 +2509,7 @@ class App:
     def _shutdown(self) -> None:
         self._reminders.stop()
         self._updates.stop()
+        self._stale.stop()
         self._watcher.stop()
         self._worker.join(timeout=5)
         self._hide_capture_border()
@@ -3267,6 +3409,17 @@ def self_test() -> None:
             raise SystemExit("alert text is missing the resume line")
         if "Resume: AI Engineer" not in meeting_alert_text({**sample(40, "resume"), "resume": "AI Engineer"}, now):
             raise SystemExit("alert text is missing the resume name")
+        quiet = stale_jobs_text([
+            {"companyName": "Stride", "jobTitle": "Engineer", "lastModifiedAt": "2026-11-20T15:00:00Z", "daysSince": 14},
+            {"companyName": "Acme", "lastModifiedAt": "2026-11-26T15:00:00Z", "daysSince": 1},
+        ])
+        if "Stride - Engineer" not in quiet or "(14 days ago)" not in quiet or "(1 day ago)" not in quiet:
+            raise SystemExit("quiet job text is missing details")
+        if "Last modified: " not in quiet or "...and" in quiet:
+            raise SystemExit("quiet job text is wrong")
+        many = stale_jobs_text([{"companyName": f"C{index}", "daysSince": 8} for index in range(STALE_LIST_LIMIT + 3)])
+        if "...and 3 more" not in many:
+            raise SystemExit("long quiet job lists should be cut short")
         if "Remaining: 40 minutes" not in alert:
             raise SystemExit("alert text is missing the remaining time")
         if "python.exe" not in running_process_names() and "pythonw.exe" not in running_process_names():
