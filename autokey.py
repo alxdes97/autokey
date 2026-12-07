@@ -48,7 +48,7 @@ except ImportError:
     )
     raise SystemExit(1)
 
-APP_VERSION = "1.5.0"
+APP_VERSION = "1.6.0"
 RELEASE_KEY = "autokey"
 UPDATE_CHECK_SECONDS = 20 * 60
 STALE_CHECK_SECONDS = 3 * 60 * 60
@@ -1214,7 +1214,7 @@ def server_origin(raw: str) -> str:
     return f"{parsed.scheme}://{parsed.netloc}"
 
 
-def interview_step_label(step: int) -> str:
+def _ordinal_suffix(step: int) -> str:
     try:
         number = int(step)
     except (TypeError, ValueError):
@@ -1231,7 +1231,15 @@ def interview_step_label(step: int) -> str:
             suffix = "nd"
         elif last == 3:
             suffix = "rd"
-    return f"{number}{suffix} interview"
+    return f"{number}{suffix}"
+
+
+def interview_step_label(step: int) -> str:
+    return f"{_ordinal_suffix(step)} interview"
+
+
+def event_step_label(step: int) -> str:
+    return f"{_ordinal_suffix(step)} event"
 
 
 def parse_server_time(value) -> datetime | None:
@@ -1653,19 +1661,51 @@ def days_label(days: int) -> str:
     return "1 day ago" if days == 1 else f"{days} days ago"
 
 
+def _int_or_none(value) -> int | None:
+    if value is None or value == "":
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def stale_event_lines(job: dict) -> list[str]:
+    lines = []
+    events = job.get("events") or []
+    if not isinstance(events, list):
+        return lines
+    for index, event in enumerate(events[:3], start=1):
+        if not isinstance(event, dict):
+            continue
+        label = str(event.get("label") or "").strip() or event_step_label(event.get("step") or index)
+        when = parse_server_time(event.get("createdAt"))
+        when_text = format_local_time(when) if when else "Unknown"
+        text = str(event.get("text") or "").strip()
+        if text:
+            lines.append(f"{label}: {text} — {when_text}")
+        else:
+            lines.append(f"{label}: {when_text}")
+    return lines
+
+
 def stale_jobs_text(jobs: list[dict]) -> str:
     blocks = []
     for job in jobs[:STALE_LIST_LIMIT]:
         company = str(job.get("companyName") or "").strip() or "Company"
         title = str(job.get("jobTitle") or "").strip()
         when = parse_server_time(job.get("lastModifiedAt"))
-        try:
-            days = int(job.get("daysSince") or 0)
-        except (TypeError, ValueError):
-            days = 0
+        days = _int_or_none(job.get("daysSince")) or 0
         heading = f"{company} - {title}" if title else company
         modified = format_local_time(when) if when else "Unknown"
-        blocks.append(f"{heading}\nLast modified: {modified} ({days_label(days)})")
+        lines = [heading, f"Last modified: {modified} ({days_label(days)})"]
+        lines.extend(stale_event_lines(job))
+        interview_when = parse_server_time(job.get("lastInterviewAt"))
+        interview_days = _int_or_none(job.get("daysSinceInterview"))
+        if interview_when is not None:
+            age = days_label(interview_days) if interview_days is not None else "unknown age"
+            lines.append(f"Last interview: {format_local_time(interview_when)} ({age})")
+        blocks.append("\n".join(lines))
     extra = len(jobs) - STALE_LIST_LIMIT
     if extra > 0:
         blocks.append(f"...and {extra} more")
@@ -1749,7 +1789,7 @@ class StaleJobsAlert(tk.Toplevel):
             justify="left",
             anchor="nw",
             font=("Segoe UI", 10),
-            wraplength=440,
+            wraplength=480,
         )
         self.body.pack(anchor="w", pady=(8, 0))
         ttk.Button(self, text="Dismiss", command=self.destroy, width=12).pack(anchor="e", pady=(12, 0))
@@ -1762,7 +1802,7 @@ class StaleJobsAlert(tk.Toplevel):
         self.body.configure(text=stale_jobs_text(jobs))
         self.deiconify()
         self.update_idletasks()
-        width = max(self.winfo_reqwidth(), 380)
+        width = max(self.winfo_reqwidth(), 420)
         height = min(self.winfo_reqheight(), self.winfo_screenheight() - 120)
         self.geometry(f"{width}x{height}+24+24")
         self.attributes("-topmost", True)
@@ -3439,13 +3479,33 @@ def self_test() -> None:
         if "Resume: AI Engineer" not in meeting_alert_text({**sample(40, "resume"), "resume": "AI Engineer"}, now):
             raise SystemExit("alert text is missing the resume name")
         quiet = stale_jobs_text([
-            {"companyName": "Stride", "jobTitle": "Engineer", "lastModifiedAt": "2026-11-20T15:00:00Z", "daysSince": 14},
+            {
+                "companyName": "Stride",
+                "jobTitle": "Engineer",
+                "lastModifiedAt": "2026-11-20T15:00:00Z",
+                "daysSince": 14,
+                "events": [
+                    {"step": 1, "label": "1st event", "text": "Recruiter emailed next steps", "createdAt": "2026-11-18T16:00:00Z"},
+                    {"step": 2, "label": "2nd event", "text": "Sent thank you", "createdAt": "2026-11-19T18:00:00Z"},
+                    {"step": 3, "label": "3rd event", "text": "Waiting on panel", "createdAt": "2026-11-20T15:00:00Z"},
+                ],
+                "lastInterviewAt": "2026-11-17T17:00:00Z",
+                "daysSinceInterview": 17,
+            },
             {"companyName": "Acme", "lastModifiedAt": "2026-11-26T15:00:00Z", "daysSince": 1},
         ])
         if "Stride - Engineer" not in quiet or "(14 days ago)" not in quiet or "(1 day ago)" not in quiet:
             raise SystemExit("quiet job text is missing details")
         if "Last modified: " not in quiet or "...and" in quiet:
             raise SystemExit("quiet job text is wrong")
+        if "1st event: Recruiter emailed next steps" not in quiet or "2nd event: Sent thank you" not in quiet:
+            raise SystemExit("quiet job text is missing recent events")
+        if "3rd event: Waiting on panel" not in quiet:
+            raise SystemExit("quiet job text is missing the 3rd event")
+        if "Last interview: " not in quiet or "(17 days ago)" not in quiet:
+            raise SystemExit("quiet job text is missing days since the last interview")
+        if event_step_label(1) != "1st event" or event_step_label(2) != "2nd event" or event_step_label(3) != "3rd event":
+            raise SystemExit("event labels are wrong")
         many = stale_jobs_text([{"companyName": f"C{index}", "daysSince": 8} for index in range(STALE_LIST_LIMIT + 3)])
         if "...and 3 more" not in many:
             raise SystemExit("long quiet job lists should be cut short")
