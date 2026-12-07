@@ -1402,9 +1402,15 @@ class JobTrackerClient:
         }
 
     def stale_jobs(self) -> list[dict]:
+        """Quiet jobs the server says are due for a notice now."""
         payload = self._authorized("GET", "/autokey/stale-jobs")
-        jobs = payload.get("jobs") if isinstance(payload, dict) else None
-        return [item for item in jobs if isinstance(item, dict)] if isinstance(jobs, list) else []
+        due = payload.get("due") if isinstance(payload, dict) else None
+        return [item for item in due if isinstance(item, dict)] if isinstance(due, list) else []
+
+    def acknowledge_stale_jobs(self, job_ids: list[str]) -> None:
+        ids = [str(item) for item in job_ids if item]
+        if ids:
+            self._authorized("POST", "/autokey/stale-jobs/ack", {"jobIds": ids})
 
     def acknowledge(self, interview_ids: list[str]) -> None:
         ids = [str(item) for item in interview_ids if item]
@@ -1667,7 +1673,10 @@ def stale_jobs_text(jobs: list[dict]) -> str:
 
 
 class StaleJobChecker:
-    """Every 3 hours, asks Job Tracker which jobs' interviews have not changed for a week."""
+    """Every 3 hours, asks Job Tracker which quiet jobs are due a notice.
+
+    The server decides: 1 day after the last event or change, then 3 days later, then weekly.
+    """
 
     def __init__(self, settings, on_stale, on_token=None) -> None:
         self._settings = settings
@@ -1711,10 +1720,19 @@ class StaleJobChecker:
             if self._on_token and client.token and client.token != token:
                 self._on_token(client.token)
             if jobs:
-                logging.info("%s job(s) have had no interview change for a week", len(jobs))
-                self._on_stale(jobs)
+                logging.info("Showing %s job(s) with no recent event or action", len(jobs))
+                self._on_stale(jobs, lambda ids: self._acknowledge(client, ids))
         finally:
             self._lock.release()
+
+    def _acknowledge(self, client: JobTrackerClient, job_ids: list[str]) -> None:
+        def work() -> None:
+            try:
+                client.acknowledge_stale_jobs(job_ids)
+            except Exception:
+                logging.exception("Could not tell Job Tracker the follow-up notice was shown")
+
+        threading.Thread(target=work, name="autokey-stale-ack", daemon=True).start()
 
 
 class StaleJobsAlert(tk.Toplevel):
@@ -1740,7 +1758,7 @@ class StaleJobsAlert(tk.Toplevel):
     def refresh(self, jobs: list[dict]) -> None:
         count = len(jobs)
         noun = "job has" if count == 1 else "jobs have"
-        self.heading.configure(text=f"{count} {noun} had no interview update for over a week")
+        self.heading.configure(text=f"{count} {noun} had no event or action")
         self.body.configure(text=stale_jobs_text(jobs))
         self.deiconify()
         self.update_idletasks()
@@ -1957,23 +1975,34 @@ class App:
         self._stale = StaleJobChecker(self._tracker_settings, self._on_stale_jobs, self._on_tracker_token)
         self._stale.start()
 
-    def _on_stale_jobs(self, jobs: list[dict]) -> None:
+    def _on_stale_jobs(self, jobs: list[dict], acknowledge=None) -> None:
+        ids = [str(job.get("jobId")) for job in jobs if job.get("jobId")]
+
         def show() -> None:
             if self._quitting:
                 return
-            if self._stale_alert is not None:
-                try:
-                    if self._stale_alert.winfo_exists():
-                        self._stale_alert.refresh(jobs)
-                        return
-                except tk.TclError:
-                    pass
-            self._stale_alert = StaleJobsAlert(self.root, jobs)
+            try:
+                self._show_stale_alert(jobs)
+            except tk.TclError:
+                logging.exception("Could not show the follow-up notice")
+                return
+            if acknowledge and ids:
+                acknowledge(ids)
 
         try:
             self.root.after(0, show)
         except (tk.TclError, RuntimeError):
             logging.exception("Could not schedule the follow-up notice")
+
+    def _show_stale_alert(self, jobs: list[dict]) -> None:
+        if self._stale_alert is not None:
+            try:
+                if self._stale_alert.winfo_exists():
+                    self._stale_alert.refresh(jobs)
+                    return
+            except tk.TclError:
+                pass
+        self._stale_alert = StaleJobsAlert(self.root, jobs)
 
     def _on_outdated(self, latest: str) -> None:
         def show() -> None:
