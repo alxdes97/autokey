@@ -48,7 +48,7 @@ except ImportError:
     )
     raise SystemExit(1)
 
-APP_VERSION = "1.6.1"
+APP_VERSION = "1.7.1"
 RELEASE_KEY = "autokey"
 UPDATE_CHECK_SECONDS = 20 * 60
 STALE_CHECK_SECONDS = 3 * 60 * 60
@@ -811,6 +811,63 @@ def hotkey_matches(hotkey: str, pressed_mods: frozenset[str], key: str) -> bool:
     return pressed_mods == mods and canonical_key_name(key) == trigger
 
 
+def hotkey_combo(hotkey: str) -> tuple[frozenset[str], str] | None:
+    try:
+        return split_hotkey(hotkey)
+    except Exception:
+        return None
+
+
+def hotkeys_same(left: str, right: str) -> bool:
+    first = hotkey_combo(left)
+    second = hotkey_combo(right)
+    if first is None or second is None:
+        try:
+            return normalize_hotkey(left) == normalize_hotkey(right)
+        except Exception:
+            return left.strip().casefold() == right.strip().casefold()
+    return first == second
+
+
+def hotkeys_overlap(left: str, right: str) -> bool:
+    """True when two combos share a key and one modifier set contains the other."""
+    first = hotkey_combo(left)
+    second = hotkey_combo(right)
+    if first is None or second is None:
+        return hotkeys_same(left, right)
+    mods_a, key_a = first
+    mods_b, key_b = second
+    if key_a != key_b:
+        return False
+    return mods_a <= mods_b or mods_b <= mods_a
+
+
+def overlapping_hotkeys(hotkey: str, owners: list[tuple[str, str]]) -> list[tuple[str, str]]:
+    found: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for other, label in owners:
+        if not other or hotkeys_same(hotkey, other) or not hotkeys_overlap(hotkey, other):
+            continue
+        marker = f"{normalize_hotkey(other)}|{label}"
+        if marker in seen:
+            continue
+        seen.add(marker)
+        found.append((other, label))
+    return found
+
+
+def confirm_hotkey_overlaps(parent: tk.Misc, hotkey: str, owners: list[tuple[str, str]]) -> bool:
+    overlaps = overlapping_hotkeys(hotkey, owners)
+    if not overlaps:
+        return True
+    lines = [f"{pretty_hotkey(hotkey)} overlaps with:"]
+    for other, label in overlaps:
+        lines.append(f"• {pretty_hotkey(other)} ({label})")
+    lines.append("")
+    lines.append("Save this hotkey anyway?")
+    return bool(messagebox.askyesno("AutoKey", "\n".join(lines), parent=parent))
+
+
 class HotkeyRouter:
     """Fire a binding only when its modifiers match exactly.
 
@@ -1005,10 +1062,17 @@ class HotkeyCapture:
 
 
 class BindingDialog(tk.Toplevel):
-    def __init__(self, master: tk.Tk, current: tuple[str, str] | None, taken: set[str]) -> None:
+    def __init__(
+        self,
+        master: tk.Tk,
+        current: tuple[str, str] | None,
+        taken: set[str],
+        owners: list[tuple[str, str]] | None = None,
+    ) -> None:
         super().__init__(master)
         self.result: tuple[str, str] | None = None
         self._taken = taken
+        self._owners = owners or []
         self._capture: HotkeyCapture | None = None
         self.title("Edit Hotkey" if current else "Add Hotkey")
         self.resizable(False, False)
@@ -1110,8 +1174,10 @@ class BindingDialog(tk.Toplevel):
         if not is_bindable(hotkey):
             messagebox.showerror("AutoKey", "Choose a key other than only Ctrl, Alt, Shift, or Win.", parent=self)
             return
-        if hotkey in self._taken:
+        if any(hotkeys_same(hotkey, other) for other in self._taken):
             messagebox.showerror("AutoKey", f"{pretty_hotkey(hotkey)} is already linked.", parent=self)
+            return
+        if not confirm_hotkey_overlaps(self, hotkey, self._owners):
             return
         file_text = self.file_var.get().strip()
         if not file_text:
@@ -1878,17 +1944,16 @@ class MeetingAlert(tk.Toplevel):
 class AreaSelector(tk.Toplevel):
     """Fullscreen drag rectangle. Esc cancels. A drag of at least 8 pixels is kept."""
 
-    _CLEAR = "#ff00ff"
-
     def __init__(self, master: tk.Misc) -> None:
         super().__init__(master)
         self.result: tuple[int, int, int, int] | None = None
         self.overrideredirect(True)
         self.attributes("-topmost", True)
-        self.configure(bg=self._CLEAR, cursor="crosshair")
+        self.attributes("-alpha", 0.35)
+        self.configure(bg="black", cursor="crosshair")
         vx, vy, vw, vh = virtual_screen()
         self.geometry(f"{max(vw, 1)}x{max(vh, 1)}+{vx}+{vy}")
-        self.canvas = tk.Canvas(self, bg=self._CLEAR, highlightthickness=0, cursor="crosshair")
+        self.canvas = tk.Canvas(self, bg="black", highlightthickness=0, cursor="crosshair")
         self.canvas.pack(fill="both", expand=True)
         self._start: tuple[int, int] | None = None
         self._origin: tuple[int, int] = (0, 0)
@@ -1898,8 +1963,6 @@ class AreaSelector(tk.Toplevel):
         self.canvas.bind("<ButtonRelease-1>", self._release)
         self.bind("<Escape>", self._cancel)
         self.after(30, self._raise)
-        self.update_idletasks()
-        self.attributes("-transparentcolor", self._CLEAR)
         self.grab_set()
 
     def _raise(self) -> None:
@@ -2628,9 +2691,11 @@ class App:
         self._suspend_hotkeys()
         try:
             taken = self._occupied_hotkeys()
+            owners = self._hotkey_owners()
             if current is not None:
-                taken.discard(current[0])
-            dialog = BindingDialog(self.root, current, taken)
+                taken = {item for item in taken if not hotkeys_same(item, current[0])}
+                owners = [(hotkey, label) for hotkey, label in owners if not hotkeys_same(hotkey, current[0])]
+            dialog = BindingDialog(self.root, current, taken, owners)
             self.root.wait_window(dialog)
             if dialog.result is None:
                 return
@@ -2651,14 +2716,19 @@ class App:
         return row_id[3:]
 
     def _occupied_hotkeys(self) -> set[str]:
-        used = {hotkey for hotkey, _path in self._bindings}
+        return {hotkey for hotkey, _label in self._hotkey_owners()}
+
+    def _hotkey_owners(self) -> list[tuple[str, str]]:
+        owners: list[tuple[str, str]] = []
+        for hotkey, path in self._bindings:
+            owners.append((hotkey, Path(path).name or path))
         if self._select_hotkey:
-            used.add(self._select_hotkey)
+            owners.append((self._select_hotkey, "start capture"))
         if self._capture_hotkey:
-            used.add(self._capture_hotkey)
+            owners.append((self._capture_hotkey, "capture"))
         if self._end_hotkey:
-            used.add(self._end_hotkey)
-        return used
+            owners.append((self._end_hotkey, "end capture"))
+        return owners
 
     def _screen_hotkey_value(self, target: str) -> str:
         if target == "select":
@@ -2768,20 +2838,39 @@ class App:
                     parent=self.root,
                 )
                 return
-        file_hotkeys = {hotkey for hotkey, _path in self._bindings}
+        file_owners = [(hotkey, Path(path).name or path) for hotkey, path in self._bindings]
         for name, label in labels.items():
             hotkey = cleaned[name]
-            if hotkey and hotkey in file_hotkeys:
+            if hotkey and any(hotkeys_same(hotkey, other) for other, _owner in file_owners):
                 self._show_screen_hotkeys()
                 self._register_hotkeys()
                 messagebox.showerror("AutoKey", f"That {label} hotkey is already used by a text file.", parent=self.root)
                 return
         values = [cleaned[name] for name in ("select", "capture", "end") if cleaned[name]]
-        if len(values) != len(set(values)):
+        if any(hotkeys_same(left, right) for index, left in enumerate(values) for right in values[index + 1 :]):
             self._show_screen_hotkeys()
             self._register_hotkeys()
             messagebox.showerror("AutoKey", "The start, capture, and end hotkeys must be different.", parent=self.root)
             return
+        pending = [
+            (cleaned["select"], "start capture"),
+            (cleaned["capture"], "capture"),
+            (cleaned["end"], "end capture"),
+        ]
+        for name, label in labels.items():
+            hotkey = cleaned[name]
+            if not hotkey:
+                continue
+            owners = file_owners + [
+                (other, other_label)
+                for other, other_label in pending
+                if other and not hotkeys_same(other, hotkey)
+            ]
+            if not confirm_hotkey_overlaps(self.root, hotkey, owners):
+                self._show_screen_hotkeys()
+                self._register_hotkeys()
+                self.screen_hint.set(f"The {label} hotkey was not saved.")
+                return
         self._select_hotkey = cleaned["select"]
         self._capture_hotkey = cleaned["capture"]
         self._end_hotkey = cleaned["end"]
@@ -2977,7 +3066,11 @@ class App:
                 continue
             hotkey = str(item.get("hotkey") or "").strip()
             path = str(item.get("file") or "").strip()
-            if not hotkey or not path or hotkey in seen:
+            try:
+                hotkey = normalize_hotkey(hotkey)
+            except Exception:
+                continue
+            if not hotkey or not path or not is_bindable(hotkey) or hotkey in seen:
                 continue
             seen.add(hotkey)
             bindings.append((hotkey, path))
@@ -3409,6 +3502,14 @@ def self_test() -> None:
             raise SystemExit("normalize failed")
         if is_bindable("ctrl+shift") or not is_bindable("ctrl+shift+a"):
             raise SystemExit("bindable check failed")
+        if not hotkeys_same("Ctrl+Shift+A", "shift+ctrl+a"):
+            raise SystemExit("same hotkey check failed")
+        if not hotkeys_overlap("ctrl+a", "ctrl+shift+a"):
+            raise SystemExit("ctrl+a should overlap ctrl+shift+a")
+        if hotkeys_overlap("ctrl+a", "alt+a") or hotkeys_overlap("ctrl+a", "ctrl+b"):
+            raise SystemExit("unrelated hotkeys should not overlap")
+        if overlapping_hotkeys("ctrl+shift+a", [("ctrl+a", "notes.txt"), ("alt+a", "other.txt")]) != [("ctrl+a", "notes.txt")]:
+            raise SystemExit("overlap listing failed")
         keyboard.parse_hotkey("ctrl+alt+1")
         if transform_text("A and C stay", [("A", "B"), ("C", "B")]) != "B and B stay":
             raise SystemExit("transform pair failed")
