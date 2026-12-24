@@ -48,7 +48,7 @@ except ImportError:
     )
     raise SystemExit(1)
 
-APP_VERSION = "1.6.0"
+APP_VERSION = "1.6.1"
 RELEASE_KEY = "autokey"
 UPDATE_CHECK_SECONDS = 20 * 60
 STALE_CHECK_SECONDS = 3 * 60 * 60
@@ -1878,16 +1878,17 @@ class MeetingAlert(tk.Toplevel):
 class AreaSelector(tk.Toplevel):
     """Fullscreen drag rectangle. Esc cancels. A drag of at least 8 pixels is kept."""
 
+    _CLEAR = "#ff00ff"
+
     def __init__(self, master: tk.Misc) -> None:
         super().__init__(master)
         self.result: tuple[int, int, int, int] | None = None
         self.overrideredirect(True)
         self.attributes("-topmost", True)
-        self.attributes("-alpha", 0.35)
-        self.configure(bg="black", cursor="crosshair")
+        self.configure(bg=self._CLEAR, cursor="crosshair")
         vx, vy, vw, vh = virtual_screen()
         self.geometry(f"{max(vw, 1)}x{max(vh, 1)}+{vx}+{vy}")
-        self.canvas = tk.Canvas(self, bg="black", highlightthickness=0, cursor="crosshair")
+        self.canvas = tk.Canvas(self, bg=self._CLEAR, highlightthickness=0, cursor="crosshair")
         self.canvas.pack(fill="both", expand=True)
         self._start: tuple[int, int] | None = None
         self._origin: tuple[int, int] = (0, 0)
@@ -1897,6 +1898,8 @@ class AreaSelector(tk.Toplevel):
         self.canvas.bind("<ButtonRelease-1>", self._release)
         self.bind("<Escape>", self._cancel)
         self.after(30, self._raise)
+        self.update_idletasks()
+        self.attributes("-transparentcolor", self._CLEAR)
         self.grab_set()
 
     def _raise(self) -> None:
